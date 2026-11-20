@@ -113,7 +113,7 @@ struct EditorScreen: View {
                 }
             }
 
-            EditorStatusBar(document: document, preferences: preferences)
+            EditorStatusBar(document: document, preferences: preferences, notice: workspace.notice)
                 .disabled(document.fileAccessError != nil)
         }
         .animation(.easeInOut(duration: 0.18), value: workspace.isFindBarPresented)
@@ -193,8 +193,8 @@ private struct EditorPane: View {
                 onTextChange: { workspace.documentDidChange(document) },
                 onJSONFormattingError: { message in
                     workspace.errorMessage = preferences.tr(
-                        "JSON 格式化失败：\(message)",
-                        "JSON formatting failed: \(message)"
+                        "JSON 处理失败：\(message)",
+                        "JSON processing failed: \(message)"
                     )
                 },
                 markdownScrollPosition: document.markdownScrollPosition,
@@ -203,7 +203,8 @@ private struct EditorPane: View {
                     NotificationCenter.default.post(name: .markdownEditorDidScroll,
                         object: MarkdownScrollRequest(documentID: document.id, position: position))
                 } : nil,
-                isMarkdownPreviewPresented: workspace.isMarkdownPreviewPresented
+                isMarkdownPreviewPresented: workspace.isMarkdownPreviewPresented,
+                onJSONNotice: { workspace.showNotice($0) }
             )
             .id(document.id)
             .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -257,10 +258,11 @@ private struct SecondaryEditorPane: View {
                 onTextChange: { workspace.documentDidChange(document) },
                 onJSONFormattingError: { message in
                     workspace.errorMessage = preferences.tr(
-                        "JSON 格式化失败：\(message)",
-                        "JSON formatting failed: \(message)"
+                        "JSON 处理失败：\(message)",
+                        "JSON processing failed: \(message)"
                     )
-                }
+                },
+                onJSONNotice: { workspace.showNotice($0) }
             )
             .id(document.id)
             }
@@ -758,11 +760,20 @@ private struct JSONToolsPanel: View {
     @ObservedObject var workspace: WorkspaceStore
     @State private var issue: JSONValidationIssue?
     @State private var status = ""
+    @State private var isValidating = false
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack { Button("格式化") { format(pretty: true) }; Button("压缩") { format(pretty: false) }; Button("排序键") { sortKeys() }; Button("校验") { validate() } }.buttonStyle(.bordered)
+            HStack {
+                Button("格式化") { send(.formatJSON) }
+                Button("压缩") { send(.minifyJSON) }
+                Button("排序键") { send(.sortJSONKeys) }
+                Button("校验") { validate() }.disabled(isValidating)
+            }.buttonStyle(.bordered)
             HStack { Button("转义") { transform(escape: true) }; Button("反转义") { transform(escape: false) }; Spacer() }
-            if let issue { Button { document.goToLine(issue.line) } label: { Label("第 \(issue.line) 行，列 \(issue.column)：\(issue.message)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }.buttonStyle(.plain) }
+            Text("格式化 / 压缩 / 排序键：有选区时只处理选区，可用 ⌘Z 撤销。")
+                .font(.caption2).foregroundStyle(.tertiary)
+            if let issue { Button { reveal(issue) } label: { Label("第 \(issue.line) 行，列 \(issue.column)：\(issue.message)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }.buttonStyle(.plain) }
+            if let notice = workspace.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
             if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             Spacer()
         }.padding(12)
@@ -771,12 +782,63 @@ private struct JSONToolsPanel: View {
             validate()
         }
     }
-    private func format(pretty: Bool) {
-        do { let data = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: Data(document.content.utf8), options: [.fragmentsAllowed]), options: pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]); document.content = String(decoding: data, as: UTF8.self); status = pretty ? "已格式化" : "已压缩"; workspace.documentDidChange(document) }
-        catch { status = "JSON 格式错误：\(error.localizedDescription)" }
+
+    /// Runs through the editor so the edit joins its undo stack and honours the selection.
+    private func send(_ action: EditorNativeAction) {
+        issue = nil
+        status = ""
+        EditorNativeActionRequest.post(action, documentID: document.id, explicit: true)
     }
-    private func sortKeys() { format(pretty: true) }
-    private func validate() { issue = JSONValidator.validate(document.content); status = issue == nil ? "JSON 校验通过" : "发现 JSON 错误" }
+
+    private func validate() {
+        guard !isValidating else { return }
+        let source = document.content
+        let revision = document.contentRevision
+        isValidating = true
+        status = "正在校验…"
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                Result { try JSONFormatter.validate(source) }
+            }.value
+            isValidating = false
+            guard document.contentRevision == revision else {
+                status = "校验期间文档已被修改，请重新校验。"
+                return
+            }
+            switch outcome {
+            case .success(let report):
+                issue = nil
+                if report.isStrict {
+                    status = "JSON 校验通过"
+                } else if report.needsRepair {
+                    status = "可以解析，但含尾逗号 / 单引号 / 未加引号的键名（非标准 JSON），点「格式化」会自动修复"
+                } else {
+                    status = "可以解析，但含注释（JSONC）；标准 JSON 不允许注释"
+                }
+            case .failure(let error):
+                if case let .syntax(line, column, offset, message)? = error as? JSONFormattingError {
+                    let found = JSONValidationIssue(message: message, utf16Location: offset, line: line, column: column)
+                    issue = found
+                    reveal(found)
+                    status = "发现 JSON 错误，已定位到出错位置"
+                } else {
+                    issue = nil
+                    status = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func reveal(_ issue: JSONValidationIssue) {
+        let length = (document.content as NSString).length
+        let range = NSRange(location: min(max(0, issue.utf16Location), length), length: 0)
+        document.selection = range
+        SearchRevealStore.shared.set(range, for: document.id)
+        NotificationCenter.default.post(
+            name: .editorSearchRevealSelection,
+            object: SearchSelectionRequest(documentID: document.id, selection: range)
+        )
+    }
     private func transform(escape: Bool) { document.content = escape ? document.content.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") : document.content.replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\"); workspace.documentDidChange(document); status = escape ? "已转义" : "已反转义" }
 }
 
@@ -1283,6 +1345,7 @@ private struct DocumentTabDropDelegate: DropDelegate {
 private struct EditorStatusBar: View {
     @ObservedObject var document: EditorDocument
     @ObservedObject var preferences: EditorPreferences
+    var notice: String?
 
     private var position: (line: Int, column: Int) {
         document.lineAndColumn(atUTF16Location: document.selection.location)
@@ -1300,6 +1363,13 @@ private struct EditorStatusBar: View {
                 Label("列模式", systemImage: "rectangle.split.3x1.fill")
                     .foregroundStyle(.green)
                     .help("列模式已开启：拖动鼠标建立矩形选区")
+            }
+            if let notice {
+                separator
+                Label(notice, systemImage: "info.circle")
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .transition(.opacity)
             }
             Spacer()
             Picker(preferences.tr("换行符", "Line ending"), selection: $document.lineEnding) {

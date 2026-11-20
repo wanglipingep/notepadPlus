@@ -30,6 +30,8 @@ struct CodeEditorView: UIViewRepresentable {
     var onMarkdownScroll: ((MarkdownScrollPosition) -> Void)? = nil
     /// Used by the editor context menu checkmark for Markdown preview.
     var isMarkdownPreviewPresented: Bool = false
+    /// Non-error feedback (formatted / already formatted / in progress).
+    var onJSONNotice: (String) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -330,6 +332,9 @@ struct CodeEditorView: UIViewRepresentable {
         private var externalReloadObserver: NSObjectProtocol?
         private var isApplyingSearchSelection = false
         private var forceSearchReveal = false
+        private var textEditGeneration: UInt = 0
+        private var jsonFormatTask: Task<Void, Never>?
+        private static var lastHandledRequestID: UUID?
 
         init(parent: CodeEditorView) {
             self.parent = parent
@@ -453,7 +458,7 @@ struct CodeEditorView: UIViewRepresentable {
                 queue: .main
             ) { [weak self] notification in
                 guard let action = notification.object as? EditorNativeAction else { return }
-                self?.perform(action)
+                self?.perform(action, request: EditorNativeActionRequest(userInfo: notification.userInfo))
             }
             // WorkspaceStore announces tab activation before changing its
             // active document. This is the last guaranteed moment when this
@@ -651,8 +656,27 @@ struct CodeEditorView: UIViewRepresentable {
             isUpdatingColumnSelection = false
         }
 
-        private func perform(_ action: EditorNativeAction) {
-            guard let textView, textView.isFirstResponder else { return }
+        private func perform(_ action: EditorNativeAction, request: EditorNativeActionRequest) {
+            guard let textView else { return }
+            let isFocused = textView.isFirstResponder
+            if request.isExplicitTarget {
+                // JSON toolbox buttons name their document; focus does not matter.
+                guard request.documentID == documentID else { return }
+            } else if !isFocused {
+                // Menu bar, toolbar and command palette can leave no editor
+                // focused; the active document's editor still has to respond.
+                guard action.worksWithoutEditorFocus,
+                      LineNumberTextView.focusedEditor == nil,
+                      request.documentID == documentID else { return }
+            }
+            // Split view can show the same document twice: handle once.
+            if let requestID = request.requestID {
+                guard Self.lastHandledRequestID != requestID else { return }
+                Self.lastHandledRequestID = requestID
+            }
+            if !isFocused, action.worksWithoutEditorFocus {
+                textView.becomeFirstResponder()
+            }
             switch action {
             case .undo: textView.undoManager?.undo()
             case .redo: textView.undoManager?.redo()
@@ -701,10 +725,15 @@ struct CodeEditorView: UIViewRepresentable {
                 (textView as? LineNumberTextView)?.setAllJSONFolds(collapsed: false)
             case .formatJSON:
                 formatJSON(in: textView, range: textView.selectedRange)
+            case .minifyJSON:
+                formatJSON(in: textView, range: textView.selectedRange, mode: .minified)
+            case .sortJSONKeys:
+                formatJSON(in: textView, range: textView.selectedRange, mode: .sortedKeys)
             }
         }
 
         func textViewDidChange(_ textView: UITextView) {
+            textEditGeneration &+= 1
             (textView as? LineNumberTextView)?.invalidateLineNumberCache()
             (textView as? LineNumberTextView)?.updateJSONFoldRegions()
             parent.text = textView.text
@@ -1196,57 +1225,179 @@ struct CodeEditorView: UIViewRepresentable {
                         (textView as? LineNumberTextView)?.setAllJSONFolds(collapsed: false)
                     },
                     UIAction(
-                        title: "格式化 JSON",
+                        title: jsonRange.length > 0 ? "格式化选中 JSON" : "格式化 JSON",
                         image: UIImage(systemName: "curlybraces")
                     ) { [weak self, weak textView] _ in
                         guard let self, let textView else { return }
                         self.formatJSON(in: textView, range: jsonRange)
+                    },
+                    UIAction(
+                        title: jsonRange.length > 0 ? "压缩选中 JSON" : "压缩 JSON",
+                        image: UIImage(systemName: "arrow.down.right.and.arrow.up.left")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.formatJSON(in: textView, range: jsonRange, mode: .minified)
+                    },
+                    UIAction(
+                        title: jsonRange.length > 0 ? "按键名排序选中 JSON" : "按键名排序 JSON",
+                        image: UIImage(systemName: "arrow.up.arrow.down")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.formatJSON(in: textView, range: jsonRange, mode: .sortedKeys)
                     }
                 ]
                 children.append(UIMenu(title: "JSON 工具", image: UIImage(systemName: "curlybraces"), children: jsonActions))
             } else {
                 children.append(UIAction(
-                    title: "格式化 JSON",
+                    title: jsonRange.length > 0 ? "格式化选中 JSON" : "格式化 JSON",
                     image: UIImage(systemName: "curlybraces")
                 ) { [weak self, weak textView] _ in
                     guard let self, let textView else { return }
                     self.formatJSON(in: textView, range: jsonRange)
                 })
+                children.append(UIAction(
+                    title: jsonRange.length > 0 ? "压缩选中 JSON" : "压缩 JSON",
+                    image: UIImage(systemName: "arrow.down.right.and.arrow.up.left")
+                ) { [weak self, weak textView] _ in
+                    guard let self, let textView else { return }
+                    self.formatJSON(in: textView, range: jsonRange, mode: .minified)
+                })
             }
             return UIMenu(children: children + suggestedActions)
         }
 
-        private func formatJSON(in textView: UITextView, range: NSRange) {
-            let isJSONDocument = parent.language == .json || parent.language == .jsonc
-            let source = textView.text as NSString
-            let selectedRange = range.length > 0
-                ? range
-                : (isJSONDocument ? NSRange(location: 0, length: source.length) : NSRange(location: 0, length: 0))
-            let safeRange = NSIntersectionRange(selectedRange, NSRange(location: 0, length: source.length))
-            guard safeRange.length > 0 else { return }
+        private enum JSONFormatMode {
+            case pretty, minified, sortedKeys
 
-            do {
-                let original = source.substring(with: safeRange)
-                let result = try JSONFormatter.format(original)
-                guard result.text != original else { return }
+            var doneMessage: String {
+                switch self {
+                case .pretty: "已格式化 JSON"
+                case .minified: "已压缩 JSON"
+                case .sortedKeys: "已按键名排序 JSON"
+                }
+            }
+
+            var unchangedMessage: String {
+                switch self {
+                case .pretty: "JSON 已是格式化状态，内容未改动"
+                case .minified: "JSON 已是压缩状态，内容未改动"
+                case .sortedKeys: "JSON 键名已有序，内容未改动"
+                }
+            }
+
+            var progressMessage: String {
+                switch self {
+                case .pretty: "正在格式化 JSON…"
+                case .minified: "正在压缩 JSON…"
+                case .sortedKeys: "正在按键名排序 JSON…"
+                }
+            }
+        }
+
+        private func formatJSON(
+            in textView: UITextView,
+            range: NSRange,
+            mode: JSONFormatMode = .pretty
+        ) {
+            guard jsonFormatTask == nil else {
+                parent.onJSONNotice("上一次 JSON 处理仍在进行，请稍候…")
+                return
+            }
+            // Command-A on longer buffers keeps a virtual whole-document
+            // selection while the native caret stays zero-length.
+            let selection = (textView as? LineNumberTextView)?.virtualSelectionRange ?? range
+            let isJSONDocument = parent.language == .json || parent.language == .jsonc
+            let indent = String(repeating: " ", count: min(max(parent.preferences.tabWidth, 1), 8))
+            let style: JSONFormatStyle = switch mode {
+            case .pretty: .pretty(indent: indent)
+            case .minified: .minified
+            case .sortedKeys: .prettySortedKeys(indent: indent)
+            }
+            let text: String = textView.text
+            let plan: @Sendable () -> Result<JSONFormatEdit?, Error> = {
+                Result {
+                    try JSONFormatter.planEdit(
+                        in: text,
+                        selection: selection,
+                        isJSONDocument: isJSONDocument,
+                        style: style
+                    )
+                }
+            }
+
+            guard (text as NSString).length >= LargeFilePolicy.largeUTF16Threshold else {
+                applyJSONFormat(plan(), mode: mode, to: textView)
+                return
+            }
+            // Large input: format off the main thread, then apply only if the
+            // buffer is still exactly what was formatted.
+            parent.onJSONNotice(mode.progressMessage)
+            let generation = textEditGeneration
+            let revision = parent.contentRevision
+            let documentID = documentID
+            jsonFormatTask = Task.detached(priority: .userInitiated) { [weak self, weak textView] in
+                let outcome = plan()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.jsonFormatTask = nil
+                    guard let textView else { return }
+                    guard self.textEditGeneration == generation,
+                          self.parent.contentRevision == revision,
+                          self.documentID == documentID
+                    else {
+                        self.parent.onJSONFormattingError("处理期间文档已被修改，已取消，内容未改动。")
+                        return
+                    }
+                    self.applyJSONFormat(outcome, mode: mode, to: textView)
+                }
+            }
+        }
+
+        private func applyJSONFormat(
+            _ outcome: Result<JSONFormatEdit?, Error>,
+            mode: JSONFormatMode,
+            to textView: UITextView
+        ) {
+            switch outcome {
+            case .success(nil):
+                parent.onJSONNotice(mode.unchangedMessage)
+            case .success(let edit?):
                 guard
-                    let start = textView.position(from: textView.beginningOfDocument, offset: safeRange.location),
-                    let end = textView.position(from: start, offset: safeRange.length),
+                    NSMaxRange(edit.range) <= (textView.text as NSString).length,
+                    let start = textView.position(from: textView.beginningOfDocument, offset: edit.range.location),
+                    let end = textView.position(from: start, offset: edit.range.length),
                     let textRange = textView.textRange(from: start, to: end)
-                else { return }
-                textView.replace(textRange, withText: result.text)
+                else {
+                    parent.onJSONFormattingError("文档范围已变化，已取消，内容未改动。")
+                    return
+                }
+                // Column / multi-selection would otherwise hijack the
+                // replacement in shouldChangeTextIn and write it per range.
+                if let lineNumberTextView = textView as? LineNumberTextView {
+                    lineNumberTextView.clearVirtualSelection(notify: false)
+                    lineNumberTextView.clearColumnSelection()
+                    lineNumberTextView.clearMultiSelections()
+                }
+                textView.replace(textRange, withText: edit.replacement)
                 textView.selectedRange = NSRange(
-                    location: safeRange.location,
-                    length: (result.text as NSString).length
+                    location: edit.range.location,
+                    length: edit.selectsResult ? (edit.replacement as NSString).length : 0
                 )
                 textViewDidChange(textView)
-            } catch {
-                // In ordinary text, the command is intentionally a no-op when
-                // the selected content is not JSON. JSON documents still show
-                // a useful diagnostic for malformed whole-document input.
-                if isJSONDocument {
-                    parent.onJSONFormattingError(error.localizedDescription)
+                if !edit.selectsResult {
+                    textView.scrollRangeToVisible(NSRange(location: edit.range.location, length: 0))
                 }
+                parent.onJSONNotice(edit.wasRepaired
+                    ? "\(mode.doneMessage)，并自动修复了尾逗号/单引号/未加引号的键名"
+                    : mode.doneMessage)
+            case .failure(let error):
+                if case let .syntax(_, _, offset, _)? = error as? JSONFormattingError {
+                    let caret = NSRange(location: min(offset, (textView.text as NSString).length), length: 0)
+                    textView.selectedRange = caret
+                    parent.selection = caret
+                    textView.scrollRangeToVisible(caret)
+                }
+                parent.onJSONFormattingError(error.localizedDescription)
             }
         }
 
@@ -1460,7 +1611,58 @@ struct CodeEditorView: UIViewRepresentable {
 enum EditorNativeAction {
     case undo, redo, cut, copy, paste, selectAll, clearColumnSelection
     case selectNextOccurrence, clearMultiSelections
-    case deleteJSONValue, foldCurrentJSON, foldAllJSON, unfoldAllJSON, formatJSON
+    case deleteJSONValue, foldCurrentJSON, foldAllJSON, unfoldAllJSON, formatJSON, minifyJSON, sortJSONKeys
+
+    /// Commands that act on the active document even when no editor has
+    /// keyboard focus (menu bar, toolbar, command palette, JSON toolbox).
+    var worksWithoutEditorFocus: Bool {
+        switch self {
+        case .deleteJSONValue, .foldCurrentJSON, .foldAllJSON, .unfoldAllJSON,
+             .formatJSON, .minifyJSON, .sortJSONKeys:
+            true
+        default:
+            false
+        }
+    }
+}
+
+/// Routing info attached to `.editorNativeAction` notifications.
+struct EditorNativeActionRequest {
+    private static let documentIDKey = "documentID"
+    private static let explicitKey = "explicitTarget"
+    private static let requestIDKey = "requestID"
+
+    var documentID: UUID?
+    /// When true only the editor showing `documentID` handles the action.
+    var isExplicitTarget = false
+    var requestID: UUID?
+
+    init(documentID: UUID?, isExplicitTarget: Bool = false) {
+        self.documentID = documentID
+        self.isExplicitTarget = isExplicitTarget
+        self.requestID = UUID()
+    }
+
+    init(userInfo: [AnyHashable: Any]?) {
+        documentID = userInfo?[Self.documentIDKey] as? UUID
+        isExplicitTarget = userInfo?[Self.explicitKey] as? Bool ?? false
+        requestID = userInfo?[Self.requestIDKey] as? UUID
+    }
+
+    var userInfo: [AnyHashable: Any] {
+        var info: [AnyHashable: Any] = [Self.explicitKey: isExplicitTarget]
+        if let documentID { info[Self.documentIDKey] = documentID }
+        if let requestID { info[Self.requestIDKey] = requestID }
+        return info
+    }
+
+    static func post(_ action: EditorNativeAction, documentID: UUID?, explicit: Bool = false) {
+        NotificationCenter.default.post(
+            name: .editorNativeAction,
+            object: action,
+            userInfo: EditorNativeActionRequest(documentID: documentID, isExplicitTarget: explicit).userInfo
+        )
+    }
 }
 
 extension Notification.Name {
@@ -1552,6 +1754,21 @@ final class ScrollPositionStore {
 }
 
 final class LineNumberTextView: UITextView {
+    /// The editor that currently owns keyboard focus, if any.
+    static weak var focusedEditor: LineNumberTextView?
+
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became { Self.focusedEditor = self }
+        return became
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned, Self.focusedEditor === self { Self.focusedEditor = nil }
+        return resigned
+    }
+
     /// Handles the standard document-close command at the text view responder
     /// level. Mac Catalyst can route ⌘W to the window responder before the
     /// SwiftUI `CommandGroup` item is considered, so the menu binding alone is

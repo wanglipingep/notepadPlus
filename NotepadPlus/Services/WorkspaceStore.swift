@@ -158,6 +158,9 @@ final class WorkspaceStore: ObservableObject {
     @Published var isSplitEditorPresented = false
     @Published var secondaryDocumentID: UUID?
     @Published var errorMessage: String?
+    /// Short-lived status text shown in the editor status bar.
+    @Published private(set) var notice: String?
+    private var noticeTask: Task<Void, Never>?
     @Published var isFileAccessImporterPresented = false
     @Published var isFolderAccessImporterPresented = false
     private(set) var fileAccessRecoveryURL: URL?
@@ -775,6 +778,16 @@ final class WorkspaceStore: ObservableObject {
             size: values?.fileSize.map(Int64.init),
             resourceIdentifier: values?.fileResourceIdentifier.map { String(describing: $0) }
         )
+    }
+
+    func showNotice(_ message: String) {
+        notice = message
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
+        }
     }
 
     func documentDidChange(_ document: EditorDocument) {

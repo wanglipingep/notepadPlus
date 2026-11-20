@@ -67,6 +67,8 @@ final class NotepadPlusAppDelegate: UIResponder, UIApplicationDelegate {
                 UIAction(title: "剪贴板历史…") { _ in DesktopMenu.send(.showClipboardHistory) },
                 UIAction(title: "文档信息") { _ in DesktopMenu.send(.showDocumentInfo) },
                 UIMenu(title: "JSON", children: [
+                    UIAction(title: "格式化 JSON（选中或全文）") { _ in DesktopMenu.send(.native(.formatJSON)) },
+                    UIAction(title: "压缩 JSON（选中或全文）") { _ in DesktopMenu.send(.native(.minifyJSON)) },
                     UIAction(title: "JSONPath 查询") { _ in DesktopMenu.send(.showJSONPath) },
                     UIAction(title: "JSON 树视图") { _ in DesktopMenu.send(.showJSONTree) },
                     UIAction(title: "JSON 工具箱") { _ in DesktopMenu.send(.showJSONTools) },

@@ -673,8 +673,6 @@ struct RootView: View {
                 Button(preferences.tr("格式化 JSON", "Format JSON")) {
                     handle(.native(.formatJSON))
                 }
-                .disabled(workspace.activeDocument?.language != .json
-                    && workspace.activeDocument?.language != .jsonc)
 
                 Button(preferences.tr("删除当前 JSON 值", "Delete JSON Value")) {
                     handle(.native(.deleteJSONValue))
@@ -1155,7 +1153,7 @@ struct RootView: View {
             if let document = workspace.activeDocument { workspace.apply(action, to: document) }
         case .native(let action):
             if !action.performStandardEditAction() {
-                NotificationCenter.default.post(name: .editorNativeAction, object: action)
+                EditorNativeActionRequest.post(action, documentID: workspace.activeDocumentID)
             }
         case .toggleMarkdownPreview:
             workspace.isMarkdownPreviewPresented.toggle()

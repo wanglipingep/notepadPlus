@@ -19,11 +19,11 @@ final class EditorCoreTests: XCTestCase {
             result.text,
             """
             {
-              "items" : [
+              "name": "NotepadPlus",
+              "items": [
                 1,
                 2
-              ],
-              "name" : "NotepadPlus"
+              ]
             }
             """
         )
@@ -41,9 +41,10 @@ final class EditorCoreTests: XCTestCase {
 
         let result = try JSONFormatter.format(source)
         XCTAssertTrue(result.wasRepaired)
+        XCTAssertTrue(result.text.contains("// 同步配置"), "comments are user data and must survive formatting")
 
         let data = try XCTUnwrap(result.text.data(using: .utf8))
-        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data, options: [.json5Allowed]) as? [String: Any])
         XCTAssertEqual(object["intfCode"] as? String, "PUSH_PERSON_ESB")
         XCTAssertEqual(object["group"] as? String, "PERSON_CODE")
         XCTAssertEqual((object["hierarchy"] as? [String: String])?["header"], "PERSON_CODE")

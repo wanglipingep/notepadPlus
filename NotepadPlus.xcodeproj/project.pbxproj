@@ -30,6 +30,7 @@
 		B00000000000000000000018 /* SystemSnippetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000018 /* SystemSnippetBridge.swift */; };
 		B00000000000000000000019 /* WorkspaceDataMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000019 /* WorkspaceDataMigration.swift */; };
 		B0000000000000000000001A /* WorkspaceFileIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001A /* WorkspaceFileIdentity.swift */; };
+		B0000000000000000000001B /* JSONFormatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001B /* JSONFormatting.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -59,6 +60,7 @@
 		C00000000000000000000018 /* SystemSnippetBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemSnippetBridge.swift; sourceTree = "<group>"; };
 		C00000000000000000000019 /* WorkspaceDataMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDataMigration.swift; sourceTree = "<group>"; };
 		C0000000000000000000001A /* WorkspaceFileIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceFileIdentity.swift; sourceTree = "<group>"; };
+		C0000000000000000000001B /* JSONFormatting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONFormatting.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -148,6 +150,7 @@
 				C00000000000000000000016 /* GroupHierarchy.swift */,
 				C00000000000000000000015 /* MarkdownPreviewCore.swift */,
 				C0000000000000000000001A /* WorkspaceFileIdentity.swift */,
+				C0000000000000000000001B /* JSONFormatting.swift */,
 			);
 			path = SharedCore;
 			sourceTree = "<group>";
@@ -246,6 +249,7 @@
 				B00000000000000000000016 /* GroupHierarchy.swift in Sources */,
 				B00000000000000000000015 /* MarkdownPreviewCore.swift in Sources */,
 				B0000000000000000000001A /* WorkspaceFileIdentity.swift in Sources */,
+				B0000000000000000000001B /* JSONFormatting.swift in Sources */,
 				B0000000000000000000000F /* KeyboardShortcutMonitor.swift in Sources */,
 				B00000000000000000000014 /* JSONFeatures.swift in Sources */,
 				B00000000000000000000017 /* HelperToolsViews.swift in Sources */,

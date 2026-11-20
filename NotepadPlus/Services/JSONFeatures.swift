@@ -77,24 +77,6 @@ struct JSONValidationIssue: Identifiable {
     let column: Int
 }
 
-enum JSONValidator {
-    static func validate(_ source: String) -> JSONValidationIssue? {
-        guard let data = source.data(using: .utf8) else { return JSONValidationIssue(message: "无法读取文本", utf16Location: 0, line: 1, column: 1) }
-        do { _ = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]); return nil }
-        catch {
-            let ns = source as NSString
-            let lineHint = (error as NSError).userInfo["NSJSONSerializationErrorLineNumber"] as? Int
-            let columnHint = (error as NSError).userInfo["NSJSONSerializationErrorColumnNumber"] as? Int
-            let line = lineHint ?? 1
-            let column = columnHint ?? 1
-            let lines = source.components(separatedBy: "\n")
-            let before = lines.prefix(max(0, line - 1)).reduce(0) { total, item in total + (item as NSString).length + 1 }
-            let location = min(ns.length, max(0, before + column - 1))
-            return JSONValidationIssue(message: error.localizedDescription, utf16Location: location, line: line, column: column)
-        }
-    }
-}
-
 struct JSONTreeNode: Identifiable {
     let id = UUID()
     let key: String
