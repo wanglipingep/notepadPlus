@@ -62,6 +62,7 @@ final class NotepadPlusAppDelegate: UIResponder, UIApplicationDelegate {
                 UIAction(title: "函数列表") { _ in DesktopMenu.send(.showFunctionList) },
                 UIAction(title: "命令面板…") { _ in DesktopMenu.send(.showCommandPalette) },
                 UIAction(title: "搜索文件（全盘）…") { _ in DesktopMenu.send(.showFileSearch) },
+                UIAction(title: "文件比对…") { _ in DesktopMenu.send(.showFileCompare) },
                 UIAction(title: "搜索代码片段…") { _ in DesktopMenu.send(.showSnippets) },
                 UIAction(title: "新建代码片段…") { _ in DesktopMenu.send(.showCreateSnippet) },
                 UIAction(title: "剪贴板历史…") { _ in DesktopMenu.send(.showClipboardHistory) },
@@ -191,6 +192,7 @@ private struct ViewPanelCommands: Commands {
             Button("书签面板") { DesktopMenu.send(.showBookmarksPanel) }
             Button("文档信息") { DesktopMenu.send(.showDocumentInfo) }
             Button("搜索文件（全盘）…") { DesktopMenu.send(.showFileSearch) }
+            Button("文件比对…") { DesktopMenu.send(.showFileCompare) }
             Button("搜索代码片段…") { DesktopMenu.send(.showSnippets) }
             Button("剪贴板历史…") { DesktopMenu.send(.showClipboardHistory) }
             Menu("底部面板") {

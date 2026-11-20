@@ -118,6 +118,7 @@ struct RootView: View {
     @State private var isCommandPalettePresented = false
     @State private var isQuickOpenPresented = false
     @State private var isFileSearchPresented = false
+    @State private var isFileComparePresented = false
     @State private var isSnippetsPresented = false
     @State private var snippetsEntryMode: SnippetsEntryMode = .search
     @State private var isClipboardHistoryPresented = false
@@ -160,6 +161,7 @@ struct RootView: View {
                     }
                 }
                 fileSearchFloatingOverlay
+                fileCompareFloatingOverlay
                 snippetsFloatingOverlay
                 clipboardFloatingOverlay
                 settingsFloatingOverlay
@@ -776,6 +778,7 @@ struct RootView: View {
             }
             Section("辅助工具") {
                 Button("搜索文件…") { openFileSearchFromMenu() }
+                Button("文件比对…") { isFileComparePresented = true }
                 Button("搜索代码片段…") { openSnippetsPalette(mode: .search) }
                 Button("新建代码片段…") { openSnippetsPalette(mode: .create) }
                 Button("剪贴板历史…") { openClipboardHistory() }
@@ -901,6 +904,25 @@ struct RootView: View {
                 )
             }
             .zIndex(40)
+        }
+    }
+
+    @ViewBuilder
+    private var fileCompareFloatingOverlay: some View {
+        if isFileComparePresented {
+            FloatingPanelHost(
+                isPresented: $isFileComparePresented,
+                title: preferences.tr("文件比对", "Compare Files"),
+                showsScrim: false,
+                initialSize: CGSize(width: 1120, height: 700)
+            ) {
+                FileCompareView(
+                    workspace: workspace,
+                    preferences: preferences,
+                    dismiss: { isFileComparePresented = false }
+                )
+            }
+            .zIndex(42)
         }
     }
 
@@ -1171,6 +1193,8 @@ struct RootView: View {
             isQuickOpenPresented = true
         case .showFileSearch:
             isFileSearchPresented = true
+        case .showFileCompare:
+            isFileComparePresented = true
         case .showSnippets:
             openSnippetsPalette(mode: .search)
         case .showCreateSnippet:
@@ -2111,6 +2135,7 @@ enum DesktopCommand {
     case showCommandPalette
     case quickOpen
     case showFileSearch
+    case showFileCompare
     case showSnippets
     case showCreateSnippet
     case showClipboardHistory
@@ -2149,6 +2174,7 @@ private struct CommandPaletteView: View {
             Item(id: "doc-info", title: "文档信息", subtitle: "视图 · 底部面板", icon: "info.circle", command: .showDocumentInfo),
             Item(id: "select-next", title: "选择下一个匹配项", subtitle: "编辑", icon: "plus.magnifyingglass", command: .native(.selectNextOccurrence)),
             Item(id: "file-search", title: "搜索文件（全盘）…", subtitle: "搜索 / 辅助工具", icon: "doc.text.magnifyingglass", command: .showFileSearch),
+            Item(id: "compare", title: "文件比对…", subtitle: "搜索 / 辅助工具", icon: "rectangle.split.2x1", command: .showFileCompare),
             Item(id: "snippets", title: "搜索代码片段…", subtitle: "辅助工具", icon: "text.badge.plus", command: .showSnippets),
             Item(id: "snippets-create", title: "新建代码片段…", subtitle: "辅助工具", icon: "doc.badge.plus", command: .showCreateSnippet),
             Item(id: "clipboard", title: "剪贴板历史…", subtitle: "辅助工具", icon: "clipboard", command: .showClipboardHistory),
@@ -2633,3 +2659,5 @@ extension EditorNativeAction {
         return true
     }
 }
+
+

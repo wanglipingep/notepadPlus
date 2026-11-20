@@ -1285,6 +1285,14 @@ struct CodeEditorView: UIViewRepresentable {
                 }
             }
 
+            var undoActionName: String {
+                switch self {
+                case .pretty: "格式化 JSON"
+                case .minified: "压缩 JSON"
+                case .sortedKeys: "按键名排序 JSON"
+                }
+            }
+
             var progressMessage: String {
                 switch self {
                 case .pretty: "正在格式化 JSON…"
@@ -1378,11 +1386,23 @@ struct CodeEditorView: UIViewRepresentable {
                     lineNumberTextView.clearColumnSelection()
                     lineNumberTextView.clearMultiSelections()
                 }
-                textView.replace(textRange, withText: edit.replacement)
-                textView.selectedRange = NSRange(
-                    location: edit.range.location,
-                    length: edit.selectsResult ? (edit.replacement as NSString).length : 0
-                )
+                let replacementLength = (edit.replacement as NSString).length
+                if let lineNumberTextView = textView as? LineNumberTextView,
+                   edit.range.length + replacementLength >= LargeFilePolicy.largeReplacementUTF16Threshold,
+                   lineNumberTextView.replaceLargeRange(
+                       edit.range,
+                       with: edit.replacement,
+                       selectsResult: edit.selectsResult,
+                       actionName: mode.undoActionName
+                   ) {
+                    // Handled without UITextView.replace; see replaceLargeRange.
+                } else {
+                    textView.replace(textRange, withText: edit.replacement)
+                    textView.selectedRange = NSRange(
+                        location: edit.range.location,
+                        length: edit.selectsResult ? replacementLength : 0
+                    )
+                }
                 textViewDidChange(textView)
                 if !edit.selectsResult {
                     textView.scrollRangeToVisible(NSRange(location: edit.range.location, length: 0))
@@ -3438,6 +3458,44 @@ final class LineNumberTextView: UITextView {
             clearColumnSelection()
         }
         columnTextDidChange?()
+    }
+
+    /// Replaces `range` with `replacement` for edits that touch megabytes of text.
+    ///
+    /// `UITextView.replace(_:withText:)` runs the keyboard's smart-punctuation
+    /// check even when smart quotes/dashes are off, and that check tokenises the
+    /// text around the edit. Formatting a 27 MB single-line JSON spent more than
+    /// a minute in it with the UI frozen. Rebuilding the string and assigning it
+    /// (the path search/replace already uses) keeps one undo step and avoids it.
+    ///
+    /// A selected result is only restored natively while it is small; a huge
+    /// native selection would make TextKit lay out every glyph, so a result that
+    /// covers the whole buffer is re-selected as the cheap virtual selection and
+    /// anything else collapses to a caret.
+    func replaceLargeRange(
+        _ range: NSRange,
+        with replacement: String,
+        selectsResult: Bool,
+        actionName: String
+    ) -> Bool {
+        let current = (text ?? "") as NSString
+        guard range.location >= 0, NSMaxRange(range) <= current.length else { return false }
+        let replacementLength = (replacement as NSString).length
+        let coversWholeText = range.location == 0 && range.length == current.length
+        let newText = coversWholeText
+            ? replacement
+            : current.replacingCharacters(in: range, with: replacement)
+        let nativeSelectionLimit = 4_096
+        let keepsNativeSelection = selectsResult && replacementLength <= nativeSelectionLimit
+        applySearchReplacement(
+            newText,
+            selection: NSRange(location: range.location, length: keepsNativeSelection ? replacementLength : 0)
+        )
+        undoManager?.setActionName(actionName)
+        if selectsResult, !keepsNativeSelection, coversWholeText {
+            selectAllFast()
+        }
+        return true
     }
 
     /// Keep one search operation in the editor's native undo/redo stack.

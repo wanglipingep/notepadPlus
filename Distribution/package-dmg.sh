@@ -71,7 +71,8 @@ hdiutil attach -readonly -nobrowse -noautoopen -quiet \
 package_mounted=true
 package_verified_app="$package_verify_mount/NotepadPlus.app"
 codesign --verify --deep --strict "$package_verified_app"
-lipo "$package_verified_app/Contents/MacOS/NotepadPlus" -verify_arch arm64 x86_64
+lipo "$package_verified_app/Contents/MacOS/NotepadPlus" -verify_arch arm64
+lipo "$package_verified_app/Contents/MacOS/NotepadPlus" -verify_arch x86_64
 [[ "$(readlink "$package_verify_mount/Applications")" == /Applications ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$package_verified_app/Contents/Info.plist")" == "$package_identifier" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$package_verified_app/Contents/Info.plist")" == "$package_version" ]]

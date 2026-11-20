@@ -1675,6 +1675,10 @@ public enum LargeFilePolicy: Sendable {
     /// Virtual Select All kicks in well below the large-file tier.
     public static let virtualSelectAllUTF16Threshold = 4_096
     public static let jsonHighlightUTF16Limit = 2_000_000
+    /// Programmatic edits touching at least this much text bypass
+    /// `UITextView.replace(_:withText:)`, whose smart-punctuation pass is
+    /// proportional to the surrounding text and freezes the UI on large buffers.
+    public static let largeReplacementUTF16Threshold = 200_000
 
     public enum Tier: String, Sendable {
         case normal
