@@ -33,6 +33,7 @@
 		B0000000000000000000001B /* JSONFormatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001B /* JSONFormatting.swift */; };
 		B0000000000000000000001C /* TextDiff.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001C /* TextDiff.swift */; };
 		B0000000000000000000001D /* FileCompareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001D /* FileCompareView.swift */; };
+		B0000000000000000000001E /* AppActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001E /* AppActivity.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -65,6 +66,7 @@
 		C0000000000000000000001B /* JSONFormatting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONFormatting.swift; sourceTree = "<group>"; };
 		C0000000000000000000001C /* TextDiff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextDiff.swift; sourceTree = "<group>"; };
 		C0000000000000000000001D /* FileCompareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileCompareView.swift; sourceTree = "<group>"; };
+		C0000000000000000000001E /* AppActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppActivity.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -127,6 +129,7 @@
 				C00000000000000000000005 /* SyntaxHighlighter.swift */,
 				C00000000000000000000012 /* KeyboardShortcutMonitor.swift */,
 				C00000000000000000000018 /* SystemSnippetBridge.swift */,
+				C0000000000000000000001E /* AppActivity.swift */,
 				C00000000000000000000019 /* WorkspaceDataMigration.swift */,
 				C00000000000000000000014 /* JSONFeatures.swift */,
 			);
@@ -262,6 +265,7 @@
 				B00000000000000000000017 /* HelperToolsViews.swift in Sources */,
 				B0000000000000000000001D /* FileCompareView.swift in Sources */,
 				B00000000000000000000018 /* SystemSnippetBridge.swift in Sources */,
+				B0000000000000000000001E /* AppActivity.swift in Sources */,
 				B00000000000000000000019 /* WorkspaceDataMigration.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -318,7 +322,7 @@
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = NotepadPlus/NotepadPlus.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				"CODE_SIGN_STYLE[sdk=macosx*]" = Manual;
-				CURRENT_PROJECT_VERSION = 28;
+				CURRENT_PROJECT_VERSION = 29;
 				DEVELOPMENT_ASSET_PATHS = "";
 				"DEVELOPMENT_TEAM[sdk=macosx*]" = "";
 				ENABLE_APP_SANDBOX = NO;
@@ -335,7 +339,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.9.7;
+				MARKETING_VERSION = 2.9.8;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wanglp.notepadplus;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = "";
@@ -355,7 +359,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = NotepadPlus/NotepadPlus.entitlements;
 				"CODE_SIGN_STYLE[sdk=macosx*]" = Automatic;
-				CURRENT_PROJECT_VERSION = 28;
+				CURRENT_PROJECT_VERSION = 29;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = XDB37FJW2A;
 				ENABLE_APP_SANDBOX = NO;
@@ -372,7 +376,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.9.7;
+				MARKETING_VERSION = 2.9.8;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wanglp.notepadplus;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

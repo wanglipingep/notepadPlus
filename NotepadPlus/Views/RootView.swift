@@ -1440,6 +1440,104 @@ private struct SignatureTickerView: View {
     }
 }
 
+/// Wakes a title-bar signature only when its frame can change: once at each
+/// phase boundary, and every `frameInterval` inside a moving phase. A periodic
+/// 24–30 fps timeline kept the main thread at roughly a quarter of a core
+/// even while nothing moved. A paused schedule renders once and stops.
+///
+/// Phase times are measured on the same `timeIntervalSinceReferenceDate`
+/// cycle the views use to locate the current quote.
+private struct SignaturePlaybackSchedule: TimelineSchedule {
+    struct Phase {
+        var duration: TimeInterval
+        var frameInterval: TimeInterval?
+
+        init(duration: TimeInterval, frameInterval: TimeInterval? = nil) {
+            self.duration = max(0, duration)
+            self.frameInterval = frameInterval
+        }
+    }
+
+    var phases: [Phase]
+    var isPaused: Bool
+
+    /// Lands entries just past a boundary so the view never resolves to the
+    /// phase that is ending.
+    private static let boundarySlack: TimeInterval = 0.002
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
+        let total = phases.reduce(0) { $0 + $1.duration }
+        let animates = !isPaused && total > Self.boundarySlack * 4
+        let lowFrequency = mode == .lowFrequency
+        var next: Date? = startDate
+        return AnyIterator {
+            guard let current = next else { return nil }
+            next = animates ? nextChange(after: current, total: total, lowFrequency: lowFrequency) : nil
+            return current
+        }
+    }
+
+    private func nextChange(after date: Date, total: TimeInterval, lowFrequency: Bool) -> Date {
+        let now = date.timeIntervalSinceReferenceDate
+        let cycleStart = (now / total).rounded(.down) * total
+        var phaseStart = cycleStart
+        for phase in phases {
+            let phaseEnd = phaseStart + phase.duration
+            if now < phaseEnd - Self.boundarySlack {
+                if let interval = phase.frameInterval, interval > 0, !lowFrequency {
+                    let step = ((now - phaseStart) / interval).rounded(.down) + 1
+                    let frame = min(phaseEnd, phaseStart + step * interval)
+                    return Date(timeIntervalSinceReferenceDate: frame + Self.boundarySlack)
+                }
+                return Date(timeIntervalSinceReferenceDate: phaseEnd + Self.boundarySlack)
+            }
+            phaseStart = phaseEnd
+        }
+        return Date(timeIntervalSinceReferenceDate: cycleStart + total + Self.boundarySlack)
+    }
+}
+
+/// Where each typewriter quote wraps, so a frame only slices a string instead
+/// of re-measuring every typed prefix (the old per-frame cost was quadratic
+/// in the quote length).
+private final class TypewriterWrapCache {
+    private var layoutKey = ""
+    private var lineStarts: [String: [Int]] = [:]
+
+    /// The visual line containing the last typed character; a full line
+    /// restarts from the leading edge.
+    func currentLine(of text: String, typedCount: Int, maxWidth: CGFloat, font: UIFont) -> String {
+        guard typedCount > 0 else { return "" }
+        let characters = Array(text)
+        let count = min(typedCount, characters.count)
+        let starts = starts(for: text, maxWidth: maxWidth, font: font)
+        let lineStart = starts.last(where: { $0 < count }) ?? 0
+        return String(characters[lineStart..<count])
+    }
+
+    private func starts(for text: String, maxWidth: CGFloat, font: UIFont) -> [Int] {
+        let key = "\(font.fontName)|\(font.pointSize)|\(maxWidth)"
+        if key != layoutKey {
+            layoutKey = key
+            lineStarts.removeAll()
+        }
+        if let cached = lineStarts[text] { return cached }
+        var starts = [0]
+        var current = ""
+        for (index, character) in text.enumerated() {
+            let trial = current + String(character)
+            if current.isEmpty || SignaturePlayback.measureWidth(trial, font: font) <= maxWidth {
+                current = trial
+            } else {
+                starts.append(index)
+                current = String(character)
+            }
+        }
+        lineStarts[text] = starts
+        return starts
+    }
+}
+
 /// Shared helpers for title-bar signature playback — every style must finish
 /// showing the full quote before advancing to the next one.
 private enum SignaturePlayback {
@@ -1804,6 +1902,7 @@ private struct TitlebarQuoteView: View {
 private struct SignatureMarqueeView: View {
     let quotes: [String]
     @ObservedObject var preferences: EditorPreferences
+    @ObservedObject private var activity = AppActivity.shared
 
     private struct Segment {
         let text: String
@@ -1824,7 +1923,17 @@ private struct SignatureMarqueeView: View {
             let viewport = max(1, proxy.size.width)
             let segments = makeSegments(viewportWidth: viewport, font: font)
             let total = max(0.1, segments.reduce(0) { $0 + $1.duration })
-            TimelineView(.periodic(from: .distantPast, by: 1.0 / 30.0)) { context in
+            let schedule = SignaturePlaybackSchedule(
+                phases: segments.flatMap { segment in
+                    [
+                        .init(duration: segment.startHold),
+                        .init(duration: segment.scrollDuration, frameInterval: 1.0 / 30.0),
+                        .init(duration: segment.endHold)
+                    ]
+                },
+                isPaused: !activity.allowsAmbientAnimation
+            )
+            TimelineView(schedule) { context in
                 let elapsed = context.date.timeIntervalSinceReferenceDate
                 let (segment, local) = locate(segments: segments, total: total, elapsed: elapsed)
                 let offset = offsetX(for: segment, local: local, viewportWidth: viewport)
@@ -1905,6 +2014,7 @@ private struct SignatureMarqueeView: View {
 private struct SignatureBlindsView: View {
     let quotes: [String]
     @ObservedObject var preferences: EditorPreferences
+    @ObservedObject private var activity = AppActivity.shared
 
     private struct Frame {
         let line: String
@@ -1916,7 +2026,11 @@ private struct SignatureBlindsView: View {
     var body: some View {
         let frames = makeFrames()
         let total = max(0.1, frames.reduce(0) { $0 + $1.duration })
-        TimelineView(.periodic(from: .distantPast, by: 0.12)) { context in
+        let schedule = SignaturePlaybackSchedule(
+            phases: frames.map { .init(duration: $0.duration) },
+            isPaused: !activity.allowsAmbientAnimation
+        )
+        TimelineView(schedule) { context in
             let elapsed = context.date.timeIntervalSinceReferenceDate
             let frame = locate(frames: frames, total: total, elapsed: elapsed)
             Text("“\(frame.line)”")
@@ -1977,6 +2091,8 @@ private struct SignatureBlindsView: View {
 private struct SignatureTypewriterView: View {
     let quotes: [String]
     @ObservedObject var preferences: EditorPreferences
+    @ObservedObject private var activity = AppActivity.shared
+    @State private var wrapCache = TypewriterWrapCache()
 
     private struct Segment {
         let full: String
@@ -1992,15 +2108,27 @@ private struct SignatureTypewriterView: View {
             )
             let segments = makeSegments()
             let total = max(0.1, segments.reduce(0) { $0 + $1.duration + $1.pause })
-            TimelineView(.periodic(from: .distantPast, by: 1.0 / 24.0)) { context in
+            let isPaused = !activity.allowsAmbientAnimation
+            let schedule = SignaturePlaybackSchedule(
+                phases: segments.flatMap { segment in
+                    [
+                        // One entry per revealed character, not per display frame.
+                        .init(duration: segment.duration, frameInterval: segment.duration / Double(max(1, segment.full.count))),
+                        .init(duration: segment.pause)
+                    ]
+                },
+                isPaused: isPaused
+            )
+            TimelineView(schedule) { context in
                 let elapsed = context.date.timeIntervalSinceReferenceDate
                 let (segment, local) = locate(segments: segments, total: total, elapsed: elapsed)
                 let typingWindow = max(0.05, segment.duration)
-                let progress = min(1, max(0, local / typingWindow))
+                // A paused title shows the whole quote rather than freezing mid-word.
+                let progress = isPaused ? 1 : min(1, max(0, local / typingWindow))
                 let count = max(0, Int(ceil(progress * Double(segment.full.count))))
-                let typed = String(segment.full.prefix(count))
-                let display = currentTypewriterLine(
-                    typed: typed,
+                let display = wrapCache.currentLine(
+                    of: segment.full,
+                    typedCount: count,
                     maxWidth: max(1, proxy.size.width),
                     font: font
                 )
@@ -2015,22 +2143,6 @@ private struct SignatureTypewriterView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
         }
-    }
-
-    /// Pack typed characters into fixed-width lines; show only the active line
-    /// so a full line restarts from the leading edge.
-    private func currentTypewriterLine(typed: String, maxWidth: CGFloat, font: UIFont) -> String {
-        guard !typed.isEmpty else { return "" }
-        var current = ""
-        for ch in typed {
-            let trial = current + String(ch)
-            if SignaturePlayback.measureWidth(trial, font: font) <= maxWidth {
-                current = trial
-            } else {
-                current = String(ch)
-            }
-        }
-        return current
     }
 
     private func makeSegments() -> [Segment] {

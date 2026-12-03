@@ -2030,6 +2030,7 @@ final class ClipboardHistoryStore: ObservableObject {
             Task { @MainActor in self?.captureIfNeeded() }
         }
         if let pollTimer {
+            pollTimer.tolerance = 0.25
             RunLoop.main.add(pollTimer, forMode: .common)
         }
         pasteboardObserver = NotificationCenter.default.addObserver(

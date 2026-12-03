@@ -305,7 +305,7 @@ struct CodeEditorView: UIViewRepresentable {
         private var isUpdatingMultiSelection = false
         private var columnSelectionConversion: DispatchWorkItem?
         private var highlightWorkItem: DispatchWorkItem?
-        private var scrollPollTimer: Timer?
+        private var scrollPollTimer: ForegroundTimer?
         fileprivate var documentID: UUID?
         private var isRestoringScrollOffset = false
         private var scrollRestorationToken = 0
@@ -405,7 +405,6 @@ struct CodeEditorView: UIViewRepresentable {
             if let externalReloadObserver { NotificationCenter.default.removeObserver(externalReloadObserver) }
             columnSelectionConversion?.cancel()
             highlightWorkItem?.cancel()
-            scrollPollTimer?.invalidate()
         }
 
         func attach(to textView: LineNumberTextView, documentID: UUID) {
@@ -439,8 +438,9 @@ struct CodeEditorView: UIViewRepresentable {
             // view without delivering the delegate callback. Polling at a
             // modest rate keeps the per-document viewport current without
             // tying it to SwiftUI's render cycle.
+            // A background window keeps its last offset; activation polls once.
             scrollPollTimer?.invalidate()
-            scrollPollTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+            scrollPollTimer = ForegroundTimer(interval: 0.08) { [weak self] in
                 self?.pollScrollOffset()
             }
             textView.columnTextDidChange = { [weak self, weak textView] in

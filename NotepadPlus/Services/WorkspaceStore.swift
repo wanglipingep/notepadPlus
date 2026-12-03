@@ -172,7 +172,7 @@ final class WorkspaceStore: ObservableObject {
     private var autosaveTasks: [UUID: Task<Void, Never>] = [:]
     private var recoveryPersistenceTasks: [UUID: Task<Void, Never>] = [:]
     private var sessionPersistenceTask: Task<Void, Never>?
-    private var fileMonitorTimer: Timer?
+    private var fileMonitorTimer: ForegroundTimer?
     private var fileSignatures: [UUID: FileSignature] = [:]
     /// Extra changes waiting while an alert is already on screen. A single
     /// `@Published` slot would otherwise drop subsequent documents.
@@ -243,7 +243,6 @@ final class WorkspaceStore: ObservableObject {
     }
 
     deinit {
-        fileMonitorTimer?.invalidate()
         for url in documentSecurityScopedURLs.values { url.stopAccessingSecurityScopedResource() }
         for url in authorizedFolderURLs { url.stopAccessingSecurityScopedResource() }
         workspaceSecurityScopedURL?.stopAccessingSecurityScopedResource()
@@ -679,8 +678,10 @@ final class WorkspaceStore: ObservableObject {
 
     private func startFileMonitoring() {
         fileMonitorTimer?.invalidate()
-        fileMonitorTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.pollFileChanges() }
+        // External edits made while NotepadPlus is in the background are
+        // picked up by the poll that runs on activation.
+        fileMonitorTimer = ForegroundTimer(interval: 1.0) { [weak self] in
+            self?.pollFileChanges()
         }
         documents.forEach { updateFileSignature(for: $0) }
     }

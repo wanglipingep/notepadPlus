@@ -97,11 +97,12 @@ enum SystemSnippetBridge {
         }
 
         // Poll as a safety net — Catalyst activation notifications can be sparse.
-        Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { _ in
+        let poll = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
             Task { @MainActor in
                 refreshFrontmost(rememberExternal: true)
             }
         }
+        poll.tolerance = 0.5
     }
 
     @discardableResult
