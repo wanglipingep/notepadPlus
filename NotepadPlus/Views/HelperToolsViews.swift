@@ -2378,7 +2378,8 @@ struct ClipboardHistoryView: View {
 /// to the NotepadPlus editor when no other app was tracked.
 @MainActor
 func pasteTextEverywhere(_ text: String, workspace: WorkspaceStore) async {
-    SystemSnippetBridge.promptAccessibilityIfNeeded()
+    // Pasting into NotepadPlus itself needs no permission; the external path
+    // asks inside pasteIntoPreviousApplication.
     if !SystemSnippetBridge.pasteTargetIsSelf {
         await SystemSnippetBridge.pasteIntoPreviousApplication(text)
         return

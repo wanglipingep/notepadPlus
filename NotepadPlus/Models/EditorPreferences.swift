@@ -561,6 +561,8 @@ final class EditorPreferences: ObservableObject {
     @AppStorage("editor.autoSave") var autoSave = true { willSet { objectWillChange.send() } }
     /// Read directly by `UpdateChecker` under the same key.
     @AppStorage(UpdateChecker.automaticChecksKey) var autoCheckUpdates = true { willSet { objectWillChange.send() } }
+    /// ⌥⌘S from any app; needs Accessibility, so it is off until the user opts in.
+    @AppStorage("app.globalSnippetHotKey") var globalSnippetHotKeyEnabled = false { willSet { objectWillChange.send() } }
     @AppStorage("app.language") private var languageRaw = AppLanguage.chinese.rawValue {
         willSet { objectWillChange.send() }
     }

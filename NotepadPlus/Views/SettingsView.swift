@@ -5,6 +5,13 @@ struct SettingsView: View {
     @ObservedObject var preferences: EditorPreferences
     var onDismiss: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var activity = AppActivity.shared
+
+    /// Re-read whenever the app comes back from System Settings.
+    private var hasAccessibilityPermission: Bool {
+        _ = activity.isActive
+        return SystemSnippetBridge.isTrustedForAccessibility
+    }
 
     var body: some View {
         NavigationStack {
@@ -158,6 +165,22 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+
+                #if targetEnvironment(macCatalyst)
+                Section("全局快捷键") {
+                    Toggle("在任意应用中按 ⌥⌘S 搜索代码片段", isOn: $preferences.globalSnippetHotKeyEnabled)
+                    if preferences.globalSnippetHotKeyEnabled, !hasAccessibilityPermission {
+                        Label("尚未获得“辅助功能”权限，快捷键暂不可用。", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                        Button("打开辅助功能设置…") {
+                            NotificationCenter.default.post(name: .openAccessibilitySettings, object: nil)
+                        }
+                    }
+                    Text("此功能需要 macOS“辅助功能”权限，用于在其他应用中监听快捷键并把代码片段粘贴回去。不开启也不影响编辑等其他功能。临时签名的安装包每次更新后，macOS 可能要求重新授权。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                #endif
             }
             .navigationTitle("偏好设置")
             .navigationBarTitleDisplayMode(.inline)

@@ -378,6 +378,9 @@ struct RootView: View {
             .onReceive(NotificationCenter.default.publisher(for: .openAccessibilitySettings)) { _ in
                 openAccessibilitySettings()
             }
+            .onChange(of: preferences.globalSnippetHotKeyEnabled) { _, _ in
+                updateSnippetGlobalHotKey(requestPermission: true)
+            }
             .onReceive(NotificationCenter.default.publisher(for: .desktopCommand)) { notification in
                 guard let command = notification.object as? DesktopCommand else { return }
                 handle(command)
@@ -1009,14 +1012,24 @@ struct RootView: View {
         SnippetGlobalHotKey.shared.onPressed = {
             NotificationCenter.default.post(name: .openSnippetsGlobalHotKey, object: nil)
         }
-        SnippetGlobalHotKey.shared.start()
+        // Launch never prompts; only turning the preference on does.
+        updateSnippetGlobalHotKey(requestPermission: false)
+        #endif
+    }
+
+    private func updateSnippetGlobalHotKey(requestPermission: Bool) {
+        #if targetEnvironment(macCatalyst)
+        if preferences.globalSnippetHotKeyEnabled {
+            SnippetGlobalHotKey.shared.start(requestPermission: requestPermission)
+        } else {
+            SnippetGlobalHotKey.shared.stop()
+        }
         #endif
     }
 
     private func openSnippetsFromGlobalHotKey() {
         // Capture the other app *before* we become frontmost (Raycast order).
         SystemSnippetBridge.captureFrontmostApplication()
-        SystemSnippetBridge.promptAccessibilityIfNeeded()
         snippetsEntryMode = .search
         isSnippetsPresented = true
         #if targetEnvironment(macCatalyst)
@@ -1032,7 +1045,6 @@ struct RootView: View {
 
     private func openClipboardHistory() {
         SystemSnippetBridge.captureFrontmostApplication()
-        SystemSnippetBridge.promptAccessibilityIfNeeded()
         isClipboardHistoryPresented = true
     }
 

@@ -1,9 +1,9 @@
 {
-  "build" : 30,
-  "downloadURL" : "https:\/\/wanglp.cn:8081\/notepadplus\/download\/NotepadPlus-2.9.9-universal.dmg",
-  "notes" : "新增版本更新提醒：在 wanglp.cn 发布新版本后，NotepadPlus 会提示「发现新版本」，并显示新版本号与更新说明；可选择「前往下载页」「跳过此版本」或「稍后提醒」。\n跳过的版本不再提醒；网站发布更新的版本（或同一版本的新 Build）时会重新提醒。只有比当前安装版本更新时才提醒，不会提示“更新”到旧版本。\n自动提醒之间至少间隔 24 小时；仅在应用位于前台时检查，不增加后台耗电。\n无网络或服务器不可用时，自动检查静默跳过、6 小时后再试，不影响打开和使用应用；手动「检查更新…」连不上时也只做温和说明。\n应用菜单与命令面板新增「检查更新…」；偏好设置 → 编辑器新增「自动检查更新」开关（默认开启）。\n打包脚本同时生成更新清单 `latest.json`，供网站发布到 `notepadplus\/latest.json`。",
+  "build" : 31,
+  "downloadURL" : "https:\/\/wanglp.cn:8081\/notepadplus\/download\/NotepadPlus-2.9.10-universal.dmg",
+  "notes" : "启动时不再弹出「NotepadPlus 想使用辅助功能来控制这台电脑」：该权限只用于 ⌥⌘S 全局快捷键和「粘贴到其他应用」，编辑等功能都不需要。\n偏好设置新增「全局快捷键」分区，「在任意应用中按 ⌥⌘S 搜索代码片段」默认关闭；只有打开这个开关时才请求权限。之前依赖 ⌥⌘S 的用户需要在偏好设置中手动开启一次。\n已开启但权限缺失（例如更新后临时签名变化）时，偏好设置会显示提示和「打开辅助功能设置…」按钮，不再反复弹出系统对话框；在系统设置授权后回到 NotepadPlus 即生效，无需重启。\n打开剪贴板历史、把代码片段粘贴到 NotepadPlus 自身时不再请求权限；只有粘贴到其他应用时才会请求。",
   "pageURL" : "https:\/\/wanglp.cn:8081\/notepadplus\/download\/",
   "releaseDate" : "2026-12-04",
-  "sha256" : "41f40ace0ed4348eff5be035aa88cdf3d702563f6202075d1ee28bc97de29a02",
-  "version" : "2.9.9"
+  "sha256" : "0056646e7a4fbfff317acdb34a408c33a3b907fad227704a02b5da2bef50a36a",
+  "version" : "2.9.10"
 }

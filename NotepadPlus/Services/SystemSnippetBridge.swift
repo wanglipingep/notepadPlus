@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import UIKit
 import Darwin
@@ -321,6 +322,9 @@ enum SystemSnippetBridge {
 
 // MARK: - Global hotkey ⌥⌘S
 
+/// Opt-in (偏好设置 → 键盘). A global key monitor only receives events once
+/// the app is trusted for Accessibility, so turning it on is the one place
+/// that asks for the permission; launching never does.
 @MainActor
 final class SnippetGlobalHotKey {
     static let shared = SnippetGlobalHotKey()
@@ -328,16 +332,55 @@ final class SnippetGlobalHotKey {
     var onPressed: (() -> Void)?
 
     private var nsMonitor: AnyObject?
-    private var started = false
+    /// A monitor installed before the permission was granted may never see
+    /// keystrokes; it is reinstalled once the app is trusted.
+    private var monitorIsTrusted = false
+    private var activitySubscription: AnyCancellable?
 
     private init() {}
 
-    func start() {
-        guard !started else { return }
-        started = true
+    var isRunning: Bool { nsMonitor != nil }
+
+    /// - Parameter requestPermission: show the system Accessibility prompt
+    ///   when not yet trusted. Only true for the user flipping the switch on.
+    func start(requestPermission: Bool) {
         SystemSnippetBridge.startFrontmostTracking()
-        SystemSnippetBridge.promptAccessibilityIfNeeded()
-        installNSEventMonitor()
+        if requestPermission {
+            SystemSnippetBridge.promptAccessibilityIfNeeded()
+        }
+        if nsMonitor == nil || (!monitorIsTrusted && SystemSnippetBridge.isTrustedForAccessibility) {
+            removeNSEventMonitor()
+            installNSEventMonitor()
+        }
+        if activitySubscription == nil {
+            // Permission is usually granted in System Settings while
+            // NotepadPlus is in the background; pick it up on return.
+            activitySubscription = AppActivity.shared.$isActive
+                .removeDuplicates()
+                .filter { $0 }
+                .sink { [weak self] _ in
+                    guard let self, self.nsMonitor != nil, !self.monitorIsTrusted,
+                          SystemSnippetBridge.isTrustedForAccessibility else { return }
+                    self.removeNSEventMonitor()
+                    self.installNSEventMonitor()
+                }
+        }
+    }
+
+    func stop() {
+        activitySubscription = nil
+        removeNSEventMonitor()
+    }
+
+    private func removeNSEventMonitor() {
+        guard let monitor = nsMonitor, let cls = NSClassFromString("NSEvent") as? NSObject.Type else {
+            nsMonitor = nil
+            return
+        }
+        let sel = NSSelectorFromString("removeMonitor:")
+        if cls.responds(to: sel) { _ = cls.perform(sel, with: monitor) }
+        nsMonitor = nil
+        monitorIsTrusted = false
     }
 
     private func installNSEventMonitor() {
@@ -360,6 +403,7 @@ final class SnippetGlobalHotKey {
         let fn = unsafeBitCast(method_getImplementation(method), to: Fn.self)
         if let monitor = fn(cls, sel, 1 << 10, handlerBlock)?.takeRetainedValue() {
             nsMonitor = monitor
+            monitorIsTrusted = SystemSnippetBridge.isTrustedForAccessibility
         }
     }
 
