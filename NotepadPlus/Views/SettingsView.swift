@@ -144,6 +144,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Stepper("制表符宽度：\(preferences.tabWidth)", value: $preferences.tabWidth, in: 2...8)
                     Toggle("自动保存已有文件", isOn: $preferences.autoSave)
+                    Toggle("自动检查更新", isOn: $preferences.autoCheckUpdates)
                 }
 
                 Section("键盘") {

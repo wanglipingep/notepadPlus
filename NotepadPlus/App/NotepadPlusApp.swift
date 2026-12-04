@@ -104,6 +104,7 @@ private struct AppFileEditCommands: Commands {
         CommandGroup(replacing: .appInfo) {
             Button("关于 NotepadPlus") { DesktopMenu.send(.showAbout) }
             Button("版本更新记录…") { DesktopMenu.send(.showReleaseNotes) }
+            Button("检查更新…") { DesktopMenu.send(.checkForUpdates) }
         }
 
         CommandGroup(replacing: .appSettings) {

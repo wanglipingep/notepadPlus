@@ -1,0 +1,9 @@
+{
+  "build" : 30,
+  "downloadURL" : "https:\/\/wanglp.cn:8081\/notepadplus\/download\/NotepadPlus-2.9.9-universal.dmg",
+  "notes" : "新增版本更新提醒：在 wanglp.cn 发布新版本后，NotepadPlus 会提示「发现新版本」，并显示新版本号与更新说明；可选择「前往下载页」「跳过此版本」或「稍后提醒」。\n跳过的版本不再提醒；网站发布更新的版本（或同一版本的新 Build）时会重新提醒。只有比当前安装版本更新时才提醒，不会提示“更新”到旧版本。\n自动提醒之间至少间隔 24 小时；仅在应用位于前台时检查，不增加后台耗电。\n无网络或服务器不可用时，自动检查静默跳过、6 小时后再试，不影响打开和使用应用；手动「检查更新…」连不上时也只做温和说明。\n应用菜单与命令面板新增「检查更新…」；偏好设置 → 编辑器新增「自动检查更新」开关（默认开启）。\n打包脚本同时生成更新清单 `latest.json`，供网站发布到 `notepadplus\/latest.json`。",
+  "pageURL" : "https:\/\/wanglp.cn:8081\/notepadplus\/download\/",
+  "releaseDate" : "2026-12-04",
+  "sha256" : "41f40ace0ed4348eff5be035aa88cdf3d702563f6202075d1ee28bc97de29a02",
+  "version" : "2.9.9"
+}

@@ -105,6 +105,7 @@ private extension View {
 struct RootView: View {
     @ObservedObject var workspace: WorkspaceStore
     @ObservedObject var preferences: EditorPreferences
+    @ObservedObject private var updateChecker = UpdateChecker.shared
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isImporterPresented = false
@@ -298,6 +299,29 @@ struct RootView: View {
                 externalFileChangeAlert(for: change)
             }
             .alert(
+                updateAlertTitle,
+                isPresented: Binding(
+                    get: { updateChecker.prompt != nil },
+                    set: { if !$0 { updateChecker.prompt = nil } }
+                ),
+                presenting: updateChecker.prompt
+            ) { prompt in
+                switch prompt {
+                case .available(let release):
+                    Button(preferences.tr("前往下载页", "Open Download Page")) {
+                        updateChecker.openDownloadPage(for: release)
+                    }
+                    Button(preferences.tr("跳过此版本", "Skip This Version")) {
+                        updateChecker.skip(release)
+                    }
+                    Button(preferences.tr("稍后提醒", "Remind Me Later"), role: .cancel) {}
+                case .upToDate, .unavailable:
+                    Button(preferences.tr("好", "OK"), role: .cancel) {}
+                }
+            } message: { prompt in
+                Text(updateAlertMessage(for: prompt))
+            }
+            .alert(
                 preferences.tr("建议先安装 NotepadPlus", "Install NotepadPlus"),
                 isPresented: $isInstallReminderPresented
             ) {
@@ -401,6 +425,7 @@ struct RootView: View {
         SystemSnippetBridge.startFrontmostTracking()
         presentInstallReminderIfNeeded()
         installSnippetGlobalHotKey()
+        UpdateChecker.shared.startAutomaticChecks()
     }
 
     private func presentInstallReminderIfNeeded() {
@@ -1015,6 +1040,33 @@ struct RootView: View {
         isFileSearchPresented = true
     }
 
+    private var updateAlertTitle: String {
+        switch updateChecker.prompt {
+        case .available: preferences.tr("发现新版本", "Update Available")
+        case .upToDate: preferences.tr("已是最新版本", "You're Up to Date")
+        case .unavailable: preferences.tr("暂时无法检查更新", "Can't Check for Updates Right Now")
+        case nil: ""
+        }
+    }
+
+    private func updateAlertMessage(for prompt: UpdateChecker.Prompt) -> String {
+        switch prompt {
+        case .available(let release):
+            let summary = preferences.tr(
+                "当前版本 \(updateChecker.currentVersion)，新版本 \(release.displayVersion) 已发布。",
+                "You have \(updateChecker.currentVersion); \(release.displayVersion) is available."
+            )
+            return release.notes.map { summary + "\n\n" + $0 } ?? summary
+        case .upToDate(let current):
+            return preferences.tr("NotepadPlus \(current) 是当前最新版本。", "NotepadPlus \(current) is the latest version.")
+        case .unavailable:
+            return preferences.tr(
+                "暂时连不上更新服务器，可能是网络未连接。这不影响 NotepadPlus 的正常使用，稍后会自动再试。",
+                "The update server can't be reached right now, possibly because you're offline. NotepadPlus works as usual and will try again later."
+            )
+        }
+    }
+
     private func externalFileChangeAlert(for change: ExternalFileChange) -> Alert {
         // Capture the change by value — on Catalyst, SwiftUI often clears the
         // `alert(item:)` binding before the button action runs, which made
@@ -1205,6 +1257,8 @@ struct RootView: View {
             isAboutPresented = true
         case .showReleaseNotes:
             isReleaseNotesPresented = true
+        case .checkForUpdates:
+            updateChecker.checkNow()
         case .zoom(let delta):
             if delta == 0 {
                 preferences.fontSize = 15
@@ -2243,6 +2297,7 @@ enum DesktopCommand {
     case customizeToolbar
     case showAbout
     case showReleaseNotes
+    case checkForUpdates
     case zoom(Double)
     case showCommandPalette
     case quickOpen
@@ -2290,6 +2345,7 @@ private struct CommandPaletteView: View {
             Item(id: "snippets", title: "搜索代码片段…", subtitle: "辅助工具", icon: "text.badge.plus", command: .showSnippets),
             Item(id: "snippets-create", title: "新建代码片段…", subtitle: "辅助工具", icon: "doc.badge.plus", command: .showCreateSnippet),
             Item(id: "clipboard", title: "剪贴板历史…", subtitle: "辅助工具", icon: "clipboard", command: .showClipboardHistory),
+            Item(id: "check-updates", title: "检查更新…", subtitle: "NotepadPlus", icon: "arrow.down.circle", command: .checkForUpdates),
             Item(id: "line", title: "跳转到行…", subtitle: "搜索", icon: "text.line.first.and.arrowtriangle.forward", command: .goToLine),
             Item(id: "next", title: "下一个标签页", subtitle: "视图", icon: "arrow.right", command: .nextTab),
             Item(id: "previous", title: "上一个标签页", subtitle: "视图", icon: "arrow.left", command: .previousTab),

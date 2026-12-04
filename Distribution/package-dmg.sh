@@ -86,5 +86,31 @@ cp "$package_temporary/signing.txt" "$package_output_dir/$package_filename.signi
     cd "$package_output_dir"
     shasum -a 256 "$package_filename" > "$package_filename.sha256"
 )
+
+# Update manifest read by the app (UpdateChecker). Upload it to
+# https://wanglp.cn:8081/notepadplus/latest.json together with the DMG.
+package_download_base="${NOTEPADPLUS_DOWNLOAD_BASE:-https://wanglp.cn:8081/notepadplus/download/}"
+package_sha256="$(cut -d ' ' -f 1 "$package_output_dir/$package_filename.sha256")"
+# Release notes: the bullets of this version's CHANGELOG section, without
+# the 发布记录 subsection.
+package_notes="$(awk -v version="$package_version" '
+    $0 ~ "^## " version "[（( ]" { inside = 1; next }
+    inside && /^## / { exit }
+    inside && /^### 发布记录/ { skip = 1; next }
+    inside && /^### / { skip = 0; next }
+    inside && !skip && /^- / { sub(/^- /, ""); print }
+' "$package_root/NotepadPlus/CHANGELOG.md")"
+package_manifest="$package_temporary/latest.plist"
+# plutil takes each value as one argument, so notes may hold any text.
+plutil -create xml1 "$package_manifest"
+plutil -insert version -string "$package_version" "$package_manifest"
+plutil -insert build -integer "$package_build" "$package_manifest"
+plutil -insert releaseDate -string "$(date +%Y-%m-%d)" "$package_manifest"
+plutil -insert pageURL -string "$package_download_base" "$package_manifest"
+plutil -insert downloadURL -string "$package_download_base$package_filename" "$package_manifest"
+plutil -insert sha256 -string "$package_sha256" "$package_manifest"
+plutil -insert notes -string "$package_notes" "$package_manifest"
+plutil -convert json -r -o "$package_output_dir/latest.json" "$package_manifest"
+printf '已生成更新清单：%s/latest.json（上传到 notepadplus/latest.json）\n' "$package_output_dir"
 printf '已生成 NotepadPlus %s（Build %s）：%s/%s\n' \
     "$package_version" "$package_build" "$package_output_dir" "$package_filename"

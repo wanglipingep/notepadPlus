@@ -559,6 +559,8 @@ final class EditorPreferences: ObservableObject {
     }
     @AppStorage("editor.tabWidth") var tabWidth = 4 { willSet { objectWillChange.send() } }
     @AppStorage("editor.autoSave") var autoSave = true { willSet { objectWillChange.send() } }
+    /// Read directly by `UpdateChecker` under the same key.
+    @AppStorage(UpdateChecker.automaticChecksKey) var autoCheckUpdates = true { willSet { objectWillChange.send() } }
     @AppStorage("app.language") private var languageRaw = AppLanguage.chinese.rawValue {
         willSet { objectWillChange.send() }
     }
