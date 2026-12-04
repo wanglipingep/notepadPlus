@@ -114,8 +114,12 @@ final class EditorDocument: ObservableObject, Identifiable {
     // though the content did not change).  Keep the derived values keyed by
     // the content revision; this mirrors the line-count cache used by native
     // editors and makes selection-only updates O(1).
-    private var cachedStatisticsRevision: UInt?
+    // The status bar reads only the line count, on every keystroke. Word and
+    // character counts walk grapheme clusters and are needed only by the
+    // statistics panel, so each value is cached and computed on demand.
+    private var cachedLineCountRevision: UInt?
     private var cachedLineCount = 1
+    private var cachedDetailStatisticsRevision: UInt?
     private var cachedWordCount = 0
     private var cachedCharacterCount = 0
     private var cachedByteCount = 0
@@ -124,49 +128,58 @@ final class EditorDocument: ObservableObject, Identifiable {
 
     private var isApplyingExternalChange = false
 
-    private func refreshStatisticsIfNeeded() {
-        guard cachedStatisticsRevision != contentRevision else { return }
-        cachedLineCount = TextStatistics.lineCount(in: content)
+    private func refreshDetailStatisticsIfNeeded() {
+        guard cachedDetailStatisticsRevision != contentRevision else { return }
         cachedWordCount = TextStatistics.wordCount(in: content)
         cachedCharacterCount = TextStatistics.characterCount(in: content)
         cachedByteCount = TextStatistics.byteCount(in: content)
-        cachedStatisticsRevision = contentRevision
+        cachedDetailStatisticsRevision = contentRevision
     }
 
     var lineCount: Int {
-        refreshStatisticsIfNeeded()
+        if cachedLineCountRevision != contentRevision {
+            cachedLineCount = TextStatistics.lineCount(in: content)
+            cachedLineCountRevision = contentRevision
+        }
         return cachedLineCount
     }
 
     var wordCount: Int {
-        refreshStatisticsIfNeeded()
+        refreshDetailStatisticsIfNeeded()
         return cachedWordCount
     }
 
     var characterCount: Int {
-        refreshStatisticsIfNeeded()
+        refreshDetailStatisticsIfNeeded()
         return cachedCharacterCount
     }
 
     var byteCount: Int {
-        refreshStatisticsIfNeeded()
+        refreshDetailStatisticsIfNeeded()
         return cachedByteCount
     }
 
     private func refreshLineStartsIfNeeded() {
         guard cachedLineStartsRevision != contentRevision else { return }
+        // Walk the native UTF-8 storage and track UTF-16 offsets by hand;
+        // iterating the UTF-16 view transcodes every scalar.
         var starts = [0]
-        starts.reserveCapacity(max(1, (content as NSString).length / 40))
-        for (index, scalar) in content.utf16.enumerated() where scalar == 10 {
-            starts.append(index + 1)
+        starts.reserveCapacity(max(1, content.utf8.count / 40))
+        var utf16Offset = 0
+        for byte in content.utf8 {
+            if byte == 0x0A { starts.append(utf16Offset + 1) }
+            if byte & 0xC0 != 0x80 { utf16Offset += byte >= 0xF0 ? 2 : 1 }
         }
         cachedLineStarts = starts
+        cachedUTF16Length = utf16Offset
         cachedLineStartsRevision = contentRevision
     }
 
+    private var cachedUTF16Length = 0
+
     func lineAndColumn(atUTF16Location location: Int) -> (line: Int, column: Int) {
         refreshLineStartsIfNeeded()
-        let length = (content as NSString).length
+        let length = cachedUTF16Length
         let safeLocation = min(max(location, 0), length)
         var low = 0
         var high = cachedLineStarts.count

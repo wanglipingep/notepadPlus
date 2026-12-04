@@ -11,6 +11,32 @@ final class EditorCoreTests: XCTestCase {
         XCTAssertEqual(SyntaxLanguage.detect(filename: "unknown"), .plainText)
     }
 
+    func testIdentifierCaseCyclesThroughAllStyles() {
+        var value = "orgName"
+        var seen: [String] = []
+        for _ in 0..<5 {
+            value = IdentifierCaseConverter.cycle(value)
+            seen.append(value)
+        }
+        XCTAssertEqual(seen, ["org_name", "org-name", "ORG_NAME", "ORG-NAME", "orgName"])
+        XCTAssertEqual(IdentifierCaseConverter.cycle("XMLHttpRequest"), "xml_http_request")
+        XCTAssertEqual(IdentifierCaseConverter.cycle("org"), "ORG")
+        XCTAssertEqual(IdentifierCaseConverter.cycle("ORG"), "org")
+        XCTAssertEqual(
+            IdentifierCaseConverter.cycle("orgName, userId: 用户"),
+            "org_name, user_id: 用户"
+        )
+    }
+
+    func testIdentifierCaseConvertsWordAtCaret() throws {
+        let text = "let orgName = 1"
+        let result = try XCTUnwrap(IdentifierCaseConverter.cycle(text: text, selection: NSRange(location: 11, length: 0)))
+        XCTAssertEqual(result.range, NSRange(location: 4, length: 7))
+        XCTAssertEqual(result.replacement, "org_name")
+        XCTAssertEqual(result.selection, NSRange(location: 12, length: 0))
+        XCTAssertNil(IdentifierCaseConverter.cycle(text: "a = 1", selection: NSRange(location: 2, length: 0)))
+    }
+
     func testJSONFormatterPrettyPrintsStrictJSON() throws {
         let result = try JSONFormatter.format(#"{"name":"NotepadPlus","items":[1,2]}"#)
 
@@ -401,6 +427,14 @@ final class EditorCoreTests: XCTestCase {
         XCTAssertEqual(TextStatistics.wordCount(in: "one two\nthree"), 3)
         XCTAssertEqual(TextStatistics.characterCount(in: "😀"), 1)
         XCTAssertEqual(TextStatistics.byteCount(in: "😀"), 4)
+    }
+
+    func testLineCountMatchesCharacterCountOfNewlines() {
+        let samples = ["", "\n", "a\nb\n", "a\r\nb\nc", "\r\n\r\n", "😀\n中文\ne\u{301}\nx", "\n\u{301}"]
+        for sample in samples {
+            let expected = sample.reduce(1) { $1 == "\n" ? $0 + 1 : $0 }
+            XCTAssertEqual(TextStatistics.lineCount(in: sample), expected, sample.debugDescription)
+        }
     }
 
     func testSelectAllRangeUsesUTF16LengthForLargeDocuments() {

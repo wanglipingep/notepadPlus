@@ -128,6 +128,7 @@ struct RootView: View {
     @State private var exportingDocumentID: UUID?
     @State private var closeAfterExport = false
     @State private var documentPendingClose: EditorDocument?
+    @State private var documentPendingExit: EditorDocument?
     @State private var showCloseConfirmation = false
     @State private var isGoToLinePresented = false
     @State private var toolbarTip: ToolbarTipEvent?
@@ -359,6 +360,29 @@ struct RootView: View {
                 Button(preferences.tr("取消", "Cancel"), role: .cancel) {
                     documentPendingClose = nil
                 }
+            }
+            .alert(
+                preferences.tr(
+                    "从文档导航中移除“\(documentPendingExit?.title ?? "文档")”？",
+                    "Remove “\(documentPendingExit?.title ?? "document")” from the navigator?"
+                ),
+                isPresented: Binding(
+                    get: { documentPendingExit != nil },
+                    set: { if !$0 { documentPendingExit = nil } }
+                )
+            ) {
+                Button(preferences.tr("移除", "Remove"), role: .destructive) {
+                    if let documentPendingExit { workspace.close(documentPendingExit) }
+                    documentPendingExit = nil
+                }
+                Button(preferences.tr("取消", "Cancel"), role: .cancel) {
+                    documentPendingExit = nil
+                }
+            } message: {
+                Text(preferences.tr(
+                    "磁盘上的文件不会被删除，之后可以重新打开。只想收起标签页请用“关闭”。",
+                    "The file on disk is not deleted and can be reopened later. Use Close to only hide the tab."
+                ))
             }
     }
 
@@ -1298,6 +1322,7 @@ struct RootView: View {
         case .paste: handle(.native(.paste))
         case .selectAll: handle(.native(.selectAll))
         case .selectNextOccurrence: handle(.native(.selectNextOccurrence))
+        case .cycleIdentifierCase: handle(.native(.cycleIdentifierCase))
         case .duplicateLine: handle(.editLine(.duplicate))
         case .deleteLine: handle(.editLine(.delete))
         case .moveLineUp: handle(.editLine(.moveUp))
@@ -1412,7 +1437,7 @@ struct RootView: View {
             documentPendingClose = document
             showCloseConfirmation = true
         } else {
-            workspace.close(document)
+            documentPendingExit = document
         }
     }
 
@@ -1662,13 +1687,14 @@ enum TitlebarQuoteLayout {
     /// Leading X of the detail column in window coordinates; 0 = unknown/hidden sidebar.
     private(set) static var detailMinX: CGFloat = 0
 
+    static let didChange = Notification.Name("NotepadPlus.titlebarQuoteLayoutDidChange")
+
     static func setDetailMinX(_ raw: CGFloat) {
         guard raw.isFinite, raw >= 0 else { return }
-        if raw < 80 || raw > 900 {
-            detailMinX = 0
-            return
-        }
-        detailMinX = raw
+        let next = raw < 80 || raw > 900 ? 0 : raw
+        guard abs(next - detailMinX) > 0.5 else { return }
+        detailMinX = next
+        NotificationCenter.default.post(name: didChange, object: nil)
     }
 }
 
@@ -1748,6 +1774,24 @@ private final class TitlebarQuoteConfigurator: NSObject, NSToolbarDelegate {
     private var coordinateScale: CGFloat = 1
     private weak var pendingWindow: UIWindow?
     private var updateScheduled = false
+    private var reinsertWork: DispatchWorkItem?
+    private var layoutObserver: NSObjectProtocol?
+
+    override init() {
+        super.init()
+        layoutObserver = NotificationCenter.default.addObserver(
+            forName: TitlebarQuoteLayout.didChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window = self.pendingWindow else { return }
+                self.scheduleUpdate(window: window)
+            }
+        }
+    }
+
+    deinit {
+        if let layoutObserver { NotificationCenter.default.removeObserver(layoutObserver) }
+    }
 
     func scheduleUpdate(window: UIWindow) {
         pendingWindow = window
@@ -1763,6 +1807,7 @@ private final class TitlebarQuoteConfigurator: NSObject, NSToolbarDelegate {
     private func update(window: UIWindow) {
         guard let scene = window.windowScene, let titlebar = scene.titlebar,
               preferences != nil else { return }
+        TitlebarWindowDrag.installIfNeeded()
         window.backgroundColor = EditorChrome.uiBackground
         if let root = window.rootViewController {
             root.view.backgroundColor = EditorChrome.uiBackground
@@ -1776,14 +1821,14 @@ private final class TitlebarQuoteConfigurator: NSObject, NSToolbarDelegate {
 
         // Traffic-light clearance for a single leading toolbar item.
         let trafficLights = 88 * coordinateScale
-        let trailing = 12 * coordinateScale
         let uikitDetail = uiKitDetailMinX(in: window)
         let detailMinX = uikitDetail > 0 ? uikitDetail : TitlebarQuoteLayout.detailMinX
-        // Internal pad only (no spacer item) — one-shot from detail edge, never accumulates.
-        let pad = detailMinX >= trafficLights + 40
-            ? max(0, detailMinX - trafficLights)
-            : 0
-        let nextWidth = max(120, window.bounds.width - trafficLights - trailing)
+        // With the sidebar shown, NSToolbar lays items out only over the detail
+        // column. An item wider than that section is shoved left over the
+        // traffic lights, so size it to the section, with the toolbar's insets.
+        let sectionStart = detailMinX >= trafficLights + 40 ? detailMinX : trafficLights
+        let sectionInsets = 24 * coordinateScale
+        let nextWidth = max(120, window.bounds.width - sectionStart - sectionInsets)
 
         if self.scene !== scene || toolbar == nil {
             self.scene = scene
@@ -1806,24 +1851,28 @@ private final class TitlebarQuoteConfigurator: NSObject, NSToolbarDelegate {
         itemWidth = nextWidth
         if let container {
             if abs(container.preferredWidth - itemWidth) > 0.5 {
+                if itemWidth < container.preferredWidth { scheduleReinsert() }
                 container.preferredWidth = itemWidth
                 toolbarItem?.uiView = container
             }
-            if abs(container.leadingPad - pad) > 0.75 {
-                container.leadingPad = pad
-            }
         }
+    }
 
-        let report = [
-            "detailMinX=\(Int(detailMinX))",
-            "pad=\(Int(pad))",
-            "traffic=\(Int(trafficLights))",
-            "quoteStart=\(Int(trafficLights + pad))",
-            "quoteWidth=\(Int(itemWidth))",
-            "window=\(Int(window.bounds.width))",
-            "scale=\(String(format: "%.3f", coordinateScale))"
-        ].joined(separator: " ")
-        try? report.write(toFile: "/tmp/notepadplus-titlebar-layout.txt", atomically: true, encoding: .utf8)
+    /// While the window shrinks, the item is briefly wider than its toolbar
+    /// section; NSToolbar then pins it over the traffic lights and does not
+    /// move it back once it fits. Re-inserting the item after the resize
+    /// settles makes the toolbar lay it out again.
+    private func scheduleReinsert() {
+        reinsertWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let toolbar = self.toolbar,
+                  let index = toolbar.items.firstIndex(where: { $0.itemIdentifier == self.quoteIdentifier })
+            else { return }
+            toolbar.removeItem(at: index)
+            toolbar.insertItem(withItemIdentifier: self.quoteIdentifier, at: index)
+        }
+        reinsertWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     private func uiKitDetailMinX(in window: UIWindow) -> CGFloat {
@@ -1887,15 +1936,18 @@ private final class TitlebarQuoteConfigurator: NSObject, NSToolbarDelegate {
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
         guard itemIdentifier == quoteIdentifier, let preferences else { return nil }
-        let hosting = UIHostingController(rootView: TitlebarQuoteView(preferences: preferences))
-        hosting.view.backgroundColor = .clear
-        let uikitDetail = pendingWindow.map(uiKitDetailMinX(in:)) ?? 0
-        let detailMinX = uikitDetail > 0 ? uikitDetail : TitlebarQuoteLayout.detailMinX
-        let trafficLights = 88 * coordinateScale
-        let pad = detailMinX >= trafficLights + 40 ? max(0, detailMinX - trafficLights) : 0
-        let container = TitlebarQuoteContainerView(contentView: hosting.view, width: itemWidth, leadingPad: pad)
-        self.hosting = hosting
-        self.container = container
+        let container: TitlebarQuoteContainerView
+        if let existing = self.container, hosting != nil {
+            existing.removeFromSuperview()
+            existing.preferredWidth = itemWidth
+            container = existing
+        } else {
+            let hosting = UIHostingController(rootView: TitlebarQuoteView(preferences: preferences))
+            hosting.view.backgroundColor = .clear
+            container = TitlebarQuoteContainerView(contentView: hosting.view, width: itemWidth, leadingPad: 0)
+            self.hosting = hosting
+            self.container = container
+        }
         let item = NSUIViewToolbarItem(itemIdentifier: itemIdentifier, uiView: container)
         item.isNavigational = true
         item.isBordered = false
@@ -1930,6 +1982,7 @@ private final class TitlebarQuoteContainerView: UIView {
         self.leadingPad = leadingPad
         super.init(frame: CGRect(x: 0, y: 0, width: width, height: 28))
         backgroundColor = .clear
+        clipsToBounds = true
         contentView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentView)
         let leading = contentView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: max(0, leadingPad))
@@ -1948,6 +2001,69 @@ private final class TitlebarQuoteContainerView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var intrinsicContentSize: CGSize { CGSize(width: preferredWidth, height: 28) }
+}
+
+/// Makes the whole title bar drag the window. The quote is a UIKit view in an
+/// NSToolbar item, and AppKit hands mouse-downs over it (and over the empty
+/// part of the item) to UIKit, which neither moves the window nor reliably
+/// reports the click. A local AppKit event monitor sees the real mouse-down
+/// first and starts the native drag, so snapping and tiling keep working.
+/// AppKit is reached through the runtime because Catalyst cannot import it.
+@MainActor
+enum TitlebarWindowDrag {
+    private static var monitor: AnyObject?
+    private static let leftMouseDownMask: UInt64 = 1 << 1
+    /// Leaves the close / minimize / zoom buttons to AppKit.
+    private static let trafficLightsWidth: CGFloat = 78
+
+    static func installIfNeeded() {
+        guard monitor == nil,
+              let eventClass = NSClassFromString("NSEvent") as? NSObject.Type
+        else { return }
+        let selector = NSSelectorFromString("addLocalMonitorForEventsMatchingMask:handler:")
+        guard eventClass.responds(to: selector) else { return }
+        typealias Handler = @convention(block) (NSObject) -> NSObject?
+        typealias AddMonitor = @convention(c) (AnyObject, Selector, UInt64, Handler) -> AnyObject?
+        let handler: Handler = { event in
+            MainActor.assumeIsolated { handle(event) ? nil : event }
+        }
+        let add = unsafeBitCast(eventClass.method(for: selector), to: AddMonitor.self)
+        monitor = add(eventClass, selector, leftMouseDownMask, handler)
+    }
+
+    /// Returns true when the mouse-down was a title-bar click and is consumed.
+    private static func handle(_ event: NSObject) -> Bool {
+        guard let window = event.value(forKey: "window") as? NSObject,
+              let location = (event.value(forKey: "locationInWindow") as? NSValue)?.cgPointValue,
+              let content = (window.value(forKey: "contentLayoutRect") as? NSValue)?.cgRectValue,
+              let frame = (window.value(forKey: "frame") as? NSValue)?.cgRectValue,
+              content.maxY < frame.height - 1,
+              location.y > content.maxY,
+              location.x > trafficLightsWidth
+        else { return false }
+
+        if (event.value(forKey: "clickCount") as? Int ?? 1) >= 2 {
+            performDoubleClickAction(on: window)
+            return true
+        }
+        let dragSelector = NSSelectorFromString("performWindowDragWithEvent:")
+        guard window.responds(to: dragSelector) else { return false }
+        _ = window.perform(dragSelector, with: event)
+        return true
+    }
+
+    private static func performDoubleClickAction(on window: NSObject) {
+        let action: String
+        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+        case "Minimize": action = "miniaturize:"
+        case "None": return
+        default: action = "zoom:"
+        }
+        let selector = NSSelectorFromString(action)
+        if window.responds(to: selector) {
+            _ = window.perform(selector, with: nil)
+        }
+    }
 }
 
 private struct TitlebarQuoteView: View {
@@ -2663,14 +2779,6 @@ private struct ReleaseNotesView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                     }
-                }
-                .onAppear {
-                    let report = "releaseNotesW=\(Int(geo.size.width)) releaseNotesH=\(Int(geo.size.height)) contentW=\(Int(contentWidth))"
-                    try? report.write(toFile: "/tmp/notepadplus-release-notes-layout.txt", atomically: true, encoding: .utf8)
-                }
-                .onChange(of: geo.size) { _, size in
-                    let report = "releaseNotesW=\(Int(size.width)) releaseNotesH=\(Int(size.height)) contentW=\(Int(max(320, size.width - 32)))"
-                    try? report.write(toFile: "/tmp/notepadplus-release-notes-layout.txt", atomically: true, encoding: .utf8)
                 }
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground))

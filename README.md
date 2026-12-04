@@ -37,13 +37,13 @@ The main product is a desktop **macOS** editor built with Mac Catalyst. `Package
 - Mac Catalyst desktop window and keyboard/mouse workflow
 - Original 1024×1024 app icon
 
-## 2.9.10 安装包（Build 31）
+## 2.9.11 安装包（Build 32）
 
-下载或打开 [`NotepadPlus-2.9.10-universal.dmg`](dist/NotepadPlus-2.9.10-universal.dmg)，将 **NotepadPlus.app** 拖到 **Applications（应用程序）**，复制完成后从“应用程序”启动。
+下载或打开 [`NotepadPlus-2.9.11-universal.dmg`](dist/NotepadPlus-2.9.11-universal.dmg)，将 **NotepadPlus.app** 拖到 **Applications（应用程序）**，复制完成后从“应用程序”启动。
 
 系统要求：macOS 14.0 或更高版本，同时支持 Apple 芯片和 Intel Mac。此安装包采用本地临时签名，未进行 Apple Developer ID 公证；首次打开方式见包内“安装说明”。
 
-本次启动时不再请求“辅助功能”权限；⌥⌘S 全局快捷键改为在偏好设置中手动开启，开启时才请求权限。完整内容见 [`版本更新记录`](NotepadPlus/CHANGELOG.md)。
+本次选中内容后滚动不再卡顿，切换标签会回到离开时的位置，新增驼峰转换（⇧⌘U，连续按循环切换命名格式），整个标题栏都可拖动窗口，并为分组与文档增加移除确认和会话快照。完整内容见 [`版本更新记录`](NotepadPlus/CHANGELOG.md)。
 
 旧版已覆盖且没有备份的分组无法自动重建，请保留原应用数据及系统备份。当前临时签名在后续更新后仍可能触发 macOS 重新授权；正式持续分发应使用同一 Developer ID 身份签名并公证。打包脚本会保留有效输入签名，也支持通过 `NOTEPADPLUS_CODESIGN_IDENTITY` 指定签名身份。
 

@@ -424,6 +424,123 @@ public enum TextTransformation: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Naming styles visited, in order, by repeated "camel case" conversions:
+/// orgName → org_name → org-name → ORG_NAME → ORG-NAME → orgName.
+public enum IdentifierCase: Int, CaseIterable, Sendable {
+    case camel
+    case snake
+    case kebab
+    case screamingSnake
+    case screamingKebab
+
+    public var next: IdentifierCase {
+        IdentifierCase(rawValue: (rawValue + 1) % IdentifierCase.allCases.count)!
+    }
+}
+
+public enum IdentifierCaseConverter {
+    private static let tokenPattern = try! NSRegularExpression(
+        pattern: "[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*"
+    )
+
+    /// Converts the selection, or the identifier around a caret, to the next
+    /// naming style. The style is read from the text itself, so pressing the
+    /// shortcut repeatedly walks the whole cycle without remembered state.
+    public static func cycle(
+        text: String,
+        selection: NSRange
+    ) -> (range: NSRange, replacement: String, selection: NSRange)? {
+        let source = text as NSString
+        let selection = NSIntersectionRange(selection, NSRange(location: 0, length: source.length))
+        if selection.length > 0 {
+            let selected = source.substring(with: selection)
+            let replacement = cycle(selected)
+            guard replacement != selected else { return nil }
+            let length = (replacement as NSString).length
+            return (selection, replacement, NSRange(location: selection.location, length: length))
+        }
+        let caret = selection.location
+        let lineRange = source.lineRange(for: NSRange(location: caret, length: 0))
+        let match = tokenPattern.matches(in: text, range: lineRange).first {
+            $0.range.location <= caret && caret <= NSMaxRange($0.range)
+        }
+        guard let range = match?.range else { return nil }
+        let token = source.substring(with: range)
+        let replacement = cycle(token)
+        guard replacement != token else { return nil }
+        let end = range.location + (replacement as NSString).length
+        return (range, replacement, NSRange(location: end, length: 0))
+    }
+
+    /// Converts every identifier in `text` to the style after the one used by
+    /// its first identifier, so a mixed selection ends up consistent.
+    public static func cycle(_ text: String) -> String {
+        let source = text as NSString
+        let matches = tokenPattern.matches(in: text, range: NSRange(location: 0, length: source.length))
+        let tokens = matches.map { source.substring(with: $0.range) }
+        guard let reference = tokens.first(where: { words(in: $0).count > 1 }) ?? tokens.first else {
+            return text
+        }
+        var target = style(of: reference).next
+        for _ in IdentifierCase.allCases {
+            let output = NSMutableString(string: text)
+            for match in matches.reversed() {
+                let token = source.substring(with: match.range)
+                output.replaceCharacters(in: match.range, with: format(words(in: token), as: target))
+            }
+            if output as String != text { return output as String }
+            target = target.next
+        }
+        return text
+    }
+
+    static func style(of token: String) -> IdentifierCase {
+        let hasLower = token.contains { $0.isLowercase }
+        let hasUpper = token.contains { $0.isUppercase }
+        if token.contains("_") { return hasLower ? .snake : .screamingSnake }
+        if token.contains("-") { return hasLower ? .kebab : .screamingKebab }
+        if hasUpper && !hasLower { return .screamingSnake }
+        return .camel
+    }
+
+    /// Splits on `_`, `-` and case boundaries; `XMLHttpRequest` gives
+    /// xml, http, request.
+    static func words(in token: String) -> [String] {
+        let characters = Array(token)
+        var words: [String] = []
+        var current = ""
+        for (index, character) in characters.enumerated() {
+            if character == "_" || character == "-" {
+                if !current.isEmpty { words.append(current) }
+                current = ""
+                continue
+            }
+            if character.isUppercase, let previous = current.last {
+                let nextIsLower = index + 1 < characters.count && characters[index + 1].isLowercase
+                if previous.isLowercase || previous.isNumber || (previous.isUppercase && nextIsLower) {
+                    words.append(current)
+                    current = ""
+                }
+            }
+            current.append(character)
+        }
+        if !current.isEmpty { words.append(current) }
+        return words.map { $0.lowercased() }
+    }
+
+    static func format(_ words: [String], as style: IdentifierCase) -> String {
+        switch style {
+        case .camel:
+            guard let first = words.first else { return "" }
+            return first + words.dropFirst().map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined()
+        case .snake: return words.joined(separator: "_")
+        case .kebab: return words.joined(separator: "-")
+        case .screamingSnake: return words.joined(separator: "_").uppercased()
+        case .screamingKebab: return words.joined(separator: "-").uppercased()
+        }
+    }
+}
+
 /// Multiline object/array regions that can be collapsed in the editor.
 public enum JSONFolding {
     /// Returns a map from the opening delimiter's 1-based line number to the
@@ -854,8 +971,17 @@ public enum TextStatistics {
         return (line, safeLocation - lineStart + 1)
     }
 
+    /// Counts "\n" characters. A CR LF pair is one Character in Swift, so an
+    /// LF directly after CR is not a "\n" character; scanning UTF-8 bytes
+    /// with that rule matches the Character count without grapheme breaking.
     public static func lineCount(in text: String) -> Int {
-        text.isEmpty ? 1 : text.reduce(1) { $1 == "\n" ? $0 + 1 : $0 }
+        var count = 1
+        var previous: UInt8 = 0
+        for byte in text.utf8 {
+            if byte == 0x0A, previous != 0x0D { count += 1 }
+            previous = byte
+        }
+        return count
     }
 
     public static func wordCount(in text: String) -> Int {
@@ -1410,15 +1536,58 @@ final class WorkspaceSessionArchive {
         try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let previous = try readIfPresent(primaryURL) ?? defaults.data(forKey: key)
         if let previous, previous != data {
-            if (try? decode(previous)) != nil {
+            if let previousSession = try? decode(previous) {
                 try previous.write(to: backupURL, options: .atomic)
                 defaults.set(previous, forKey: key + ".backup")
+                try recordHistory(previous, previous: previousSession, next: session)
             } else {
                 try preserveUnreadable(previous)
             }
         }
         try data.write(to: primaryURL, options: .atomic)
         defaults.set(data, forKey: key)
+    }
+
+    var historyDirectoryURL: URL { directoryURL.appendingPathComponent("history", isDirectory: true) }
+    static let historyLimit = 60
+    static let historyInterval: TimeInterval = 10 * 60
+
+    /// The single backup is overwritten by the next save, so a removed
+    /// document or group would be unrecoverable seconds later. Keep a dated
+    /// copy before every removal, plus a periodic one.
+    private func recordHistory(
+        _ data: Data,
+        previous: WorkspaceSessionSnapshot,
+        next: WorkspaceSessionSnapshot,
+        now: Date = Date()
+    ) throws {
+        let removesDocuments = !Set(previous.documents.map(\.id)).isSubset(of: next.documents.map(\.id))
+        let removesGroups = !Set((previous.groups ?? []).map(\.id)).isSubset(of: (next.groups ?? []).map(\.id))
+        let existing = historyFiles()
+        let latest = existing.last.flatMap {
+            try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+        let isDue = latest.map { now.timeIntervalSince($0) >= Self.historyInterval } ?? true
+        guard removesDocuments || removesGroups || isDue else { return }
+        try fileManager.createDirectory(at: historyDirectoryURL, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        let name = "session-\(formatter.string(from: now))\(removesDocuments || removesGroups ? "-before-removal" : "").json"
+        try data.write(to: historyDirectoryURL.appendingPathComponent(name), options: .atomic)
+        for stale in historyFiles().dropLast(Self.historyLimit) {
+            try? fileManager.removeItem(at: stale)
+        }
+    }
+
+    func historyFiles() -> [URL] {
+        let files = (try? fileManager.contentsOfDirectory(
+            at: historyDirectoryURL,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        return files
+            .filter { $0.lastPathComponent.hasPrefix("session-") && $0.pathExtension == "json" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     private func readIfPresent(_ url: URL) throws -> Data? {

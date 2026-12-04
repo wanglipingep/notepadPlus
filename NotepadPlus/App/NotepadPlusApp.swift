@@ -171,6 +171,8 @@ private struct AppFileEditCommands: Commands {
                 Button("删除空行") { DesktopMenu.send(.editLine(.removeEmptyLines)) }
             }
             Menu("文本转换") {
+                DesktopMenu.command("驼峰转换", action: .cycleIdentifierCase, command: .native(.cycleIdentifierCase), preferences: preferences)
+                Divider()
                 ForEach(TextTransformation.allCases) { transformation in
                     Button(preferences.title(for: transformation)) {
                         DesktopMenu.send(.transformText(transformation))

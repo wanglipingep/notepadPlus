@@ -170,7 +170,10 @@ struct CodeEditorView: UIViewRepresentable {
         // make Command-A appear to hang. Keep the virtual range in the
         // document binding while preserving the lightweight native caret.
         let hasVirtualSelection = (textView as? LineNumberTextView)?.virtualSelectionRange == selection
-        if textView.selectedRange != selection, !hasVirtualSelection, textView.markedTextRange == nil {
+        // While a coalesced selection is pending, the binding still holds an
+        // older range; pushing it back would yank the live selection.
+        if textView.selectedRange != selection, !hasVirtualSelection, textView.markedTextRange == nil,
+           !context.coordinator.hasPendingSelectionPublish {
             let targetSelection = clamped(selection, for: textView.text)
             textView.selectedRange = targetSelection
             // A programmatic navigation (for example Go To Line, bookmark
@@ -709,6 +712,8 @@ struct CodeEditorView: UIViewRepresentable {
                 }
             case .clearMultiSelections:
                 (textView as? LineNumberTextView)?.clearMultiSelections()
+            case .cycleIdentifierCase:
+                cycleIdentifierCase(in: textView, selection: textView.selectedRange)
             case .deleteJSONValue:
                 if let lineNumberTextView = textView as? LineNumberTextView,
                    lineNumberTextView.deleteJSONValue(at: textView.selectedRange) != nil {
@@ -817,8 +822,43 @@ struct CodeEditorView: UIViewRepresentable {
                     }
                 }
             }
-            if parent.selection != textView.selectedRange {
-                parent.selection = textView.selectedRange
+            publishSelectionThrottled(textView.selectedRange)
+        }
+
+        // Every published selection re-renders each SwiftUI view observing the
+        // document (status bar, editor panes, tool panels). A drag-selection
+        // that auto-scrolls changes the range every frame, so coalesce rapid
+        // changes; the latest range is always delivered.
+        private static let selectionPublishInterval: CFTimeInterval = 0.05
+        private var lastSelectionPublish: CFTimeInterval = 0
+        private var pendingSelectionPublish: DispatchWorkItem?
+        var hasPendingSelectionPublish: Bool { pendingSelectionPublish != nil }
+
+        private func publishSelectionThrottled(_ range: NSRange) {
+            pendingSelectionPublish?.cancel()
+            pendingSelectionPublish = nil
+            let elapsed = CACurrentMediaTime() - lastSelectionPublish
+            guard elapsed < Self.selectionPublishInterval else {
+                commitSelection(range)
+                return
+            }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingSelectionPublish = nil
+                guard let textView = self.textView else { return }
+                self.commitSelection(textView.selectedRange)
+            }
+            pendingSelectionPublish = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + (Self.selectionPublishInterval - elapsed),
+                execute: work
+            )
+        }
+
+        private func commitSelection(_ range: NSRange) {
+            lastSelectionPublish = CACurrentMediaTime()
+            if parent.selection != range {
+                parent.selection = range
             }
         }
 
@@ -847,9 +887,15 @@ struct CodeEditorView: UIViewRepresentable {
             )
         }
 
+        /// Both the scroll delegate and the contentOffset observer report each
+        /// frame; handle a given offset once.
+        private var lastReportedScrollOffset: CGPoint?
+
         private func textViewDidScroll(to offset: CGPoint) {
             guard !isRestoringScrollOffset else { return }
             if (textView as? LineNumberTextView)?.preservesViewport == true { return }
+            guard offset != lastReportedScrollOffset else { return }
+            lastReportedScrollOffset = offset
             let anchor = (textView as? LineNumberTextView)?.viewportAnchor
             if let lineNumberTextView = textView as? LineNumberTextView {
                 lineNumberTextView.rememberContentOffset(offset)
@@ -943,6 +989,7 @@ struct CodeEditorView: UIViewRepresentable {
         func beginScrollRestoration() {
             scrollRestorationToken &+= 1
             isRestoringScrollOffset = true
+            lastReportedScrollOffset = nil
         }
 
         func restoreScrollOffset(_ offset: CGPoint, in textView: UITextView) {
@@ -1079,7 +1126,15 @@ struct CodeEditorView: UIViewRepresentable {
                     range: range,
                     textView: textView,
                     isEnabled: hasSelection
-                )
+                ),
+                UIAction(
+                    title: "驼峰转换（\(parent.preferences.shortcut(for: .cycleIdentifierCase).display)）",
+                    subtitle: "orgName → org_name → org-name → ORG_NAME → ORG-NAME",
+                    image: UIImage(systemName: "arrow.triangle.2.circlepath")
+                ) { [weak self, weak textView] _ in
+                    guard let self, let textView else { return }
+                    self.cycleIdentifierCase(in: textView, selection: range)
+                }
             ]
 
             let transformMenu = UIMenu(
@@ -1439,6 +1494,18 @@ struct CodeEditorView: UIViewRepresentable {
             }
         }
 
+        private func cycleIdentifierCase(in textView: UITextView, selection: NSRange) {
+            guard
+                let result = IdentifierCaseConverter.cycle(text: textView.text, selection: selection),
+                let start = textView.position(from: textView.beginningOfDocument, offset: result.range.location),
+                let end = textView.position(from: start, offset: result.range.length),
+                let textRange = textView.textRange(from: start, to: end)
+            else { return }
+            textView.replace(textRange, withText: result.replacement)
+            textView.selectedRange = result.selection
+            textViewDidChange(textView)
+        }
+
         private func apply(
             _ transformation: TextTransformation,
             to range: NSRange,
@@ -1630,7 +1697,7 @@ struct CodeEditorView: UIViewRepresentable {
 
 enum EditorNativeAction {
     case undo, redo, cut, copy, paste, selectAll, clearColumnSelection
-    case selectNextOccurrence, clearMultiSelections
+    case selectNextOccurrence, clearMultiSelections, cycleIdentifierCase
     case deleteJSONValue, foldCurrentJSON, foldAllJSON, unfoldAllJSON, formatJSON, minifyJSON, sortJSONKeys
 
     /// Commands that act on the active document even when no editor has
@@ -1638,7 +1705,7 @@ enum EditorNativeAction {
     var worksWithoutEditorFocus: Bool {
         switch self {
         case .deleteJSONValue, .foldCurrentJSON, .foldAllJSON, .unfoldAllJSON,
-             .formatJSON, .minifyJSON, .sortJSONKeys:
+             .formatJSON, .minifyJSON, .sortJSONKeys, .cycleIdentifierCase:
             true
         default:
             false
@@ -1852,12 +1919,117 @@ final class LineNumberTextView: UITextView {
         rebuildLineNumberCacheIfNeeded()
         let pointSize = max((font?.pointSize ?? 15) - 2, 9)
         let digits = max(2, String(max(cachedLineStarts.count, 1)).count)
+        if let cached = cachedGutterWidth, cached.pointSize == pointSize, cached.digits == digits {
+            return cached.width
+        }
         let font = UIFont.monospacedDigitSystemFont(ofSize: pointSize, weight: .regular)
         let sample = String(repeating: "8", count: digits) as NSString
-        return max(42, ceil(sample.size(withAttributes: [.font: font]).width) + 18)
+        let width = max(42, ceil(sample.size(withAttributes: [.font: font]).width) + 18)
+        cachedGutterWidth = (pointSize, digits, width)
+        return width
     }
+    private var cachedGutterWidth: (pointSize: CGFloat, digits: Int, width: CGFloat)?
+    /// Line numbers live in their own narrow view so a scroll frame repaints
+    /// a gutter-sized strip. Drawing them in the text view itself forced the
+    /// whole viewport to be re-rasterized on the CPU for every frame.
+    private var gutterView: LineNumberGutterView?
+    /// The gutter is not repainted while scrolling, so any change in where
+    /// lines sit (edits, highlighting, wrapping, lazily laid-out text) must
+    /// repaint it.
+    private let gutterLayoutObserver = GutterLayoutObserver()
+    fileprivate var isDrawingGutter = false
+
+    fileprivate func textLayoutDidChange() {
+        guard !isDrawingGutter else { return }
+        gutterView?.setNeedsDisplay()
+    }
+    /// Paint-only overlays drawn by `draw(_:)` in content coordinates; they
+    /// must be repainted while scrolling, everything else must not.
+    private var hasScrollingOverlays: Bool {
+        virtualSelectionRange != nil || hasColumnSelection || !multiSelections.isEmpty || showWhitespace
+    }
+    private var overlayDrawnLastPass = false
+    private var lastLayoutSize: CGSize = .zero
+
+    override func setNeedsDisplay() {
+        super.setNeedsDisplay()
+        gutterView?.setNeedsDisplay()
+    }
+
+    /// Repaint for a viewport move: the gutter always, the overlay layer only
+    /// when it has (or just had) something to show.
+    private func setNeedsDisplayForViewportChange() {
+        updateGutterView()
+        if hasScrollingOverlays || overlayDrawnLastPass {
+            super.setNeedsDisplay()
+        }
+    }
+
+    override var textContainerInset: UIEdgeInsets {
+        didSet { if oldValue != textContainerInset { setNeedsDisplay() } }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if layoutManager.delegate == nil {
+            gutterLayoutObserver.owner = self
+            layoutManager.delegate = gutterLayoutObserver
+        }
+        updateGutterView()
+    }
+
+    private func updateGutterView() {
+        // UIKit sets contentOffset from inside init, before TextKit state exists.
+        guard window != nil else { return }
+        guard showLineNumbers else {
+            gutterView?.isHidden = true
+            return
+        }
+        let gutter: LineNumberGutterView
+        if let gutterView {
+            gutter = gutterView
+        } else {
+            gutter = LineNumberGutterView()
+            gutter.owner = self
+            addSubview(gutter)
+            gutterView = gutter
+        }
+        gutter.isHidden = false
+        // The gutter covers a band one viewport above and below the visible
+        // area and scrolls with the text, so it is repainted about once per
+        // screen of scrolling instead of on every frame. Horizontally it stays
+        // pinned to the visible left edge.
+        let width = gutterWidth
+        let visibleHeight = max(bounds.height, 1)
+        let band = gutter.frame
+        let covers = band.width == width
+            && band.minY <= bounds.minY
+            && band.maxY >= bounds.maxY
+            && band.height == visibleHeight * 3
+        if covers {
+            if band.minX != bounds.minX { gutter.frame.origin.x = bounds.minX }
+            return
+        }
+        gutter.frame = CGRect(
+            x: bounds.minX,
+            y: bounds.minY - visibleHeight,
+            width: width,
+            height: visibleHeight * 3
+        )
+        gutter.setNeedsDisplay()
+    }
+
+    /// TextKit adds its own content subviews; keep the gutter above the text
+    /// and the fold hit target above the gutter.
+    private func keepGutterOnTop() {
+        guard let gutterView, !gutterView.isHidden else { return }
+        bringSubviewToFront(gutterView)
+        if let foldGutterTapView { bringSubviewToFront(foldGutterTapView) }
+    }
+
     var showLineNumbers = true {
         didSet {
+            updateGutterView()
             updateFoldGutterTapView()
             setNeedsDisplay()
         }
@@ -2011,6 +2183,16 @@ final class LineNumberTextView: UITextView {
     }
 
     private func applyPreservedContentOffset(_ offset: CGPoint) {
+        if textContainer.widthTracksTextView, offset.y > contentOffset.y + bounds.height {
+            // UITextView records a restorable position on every offset change;
+            // doing so fills non-contiguous layout holes, resizes the content
+            // and resets the offset to the top. Lay out up to the target first.
+            layoutManager.ensureLayout(
+                forBoundingRect: CGRect(x: 0, y: 0, width: textContainer.size.width, height: offset.y + bounds.height * 2),
+                in: textContainer
+            )
+            layoutIfNeeded()
+        }
         let inset = adjustedContentInset
         let minimumX = -inset.left
         let minimumY = -inset.top
@@ -2153,7 +2335,7 @@ final class LineNumberTextView: UITextView {
             }
             lastKnownContentOffset = contentOffset
             updateFoldGutterTapView()
-            setNeedsDisplay()
+            setNeedsDisplayForViewportChange()
             if oldValue != contentOffset, !preservesViewport {
                 contentOffsetDidChange?(contentOffset)
             }
@@ -2561,8 +2743,21 @@ final class LineNumberTextView: UITextView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        // UIScrollView lays out on every scroll frame; only a size change
+        // needs the full overlay layer repainted.
+        if bounds.size != lastLayoutSize {
+            lastLayoutSize = bounds.size
+            setNeedsDisplay()
+        }
+        setNeedsDisplayForViewportChange()
         updateFoldGutterTapView()
-        setNeedsDisplay()
+    }
+
+    override func didAddSubview(_ subview: UIView) {
+        super.didAddSubview(subview)
+        if subview !== gutterView, subview !== foldGutterTapView {
+            keepGutterOnTop()
+        }
     }
 
     private func updateFoldGutterTapView() {
@@ -2606,36 +2801,45 @@ final class LineNumberTextView: UITextView {
     }
 
     override func draw(_ rect: CGRect) {
-        rebuildLineNumberCacheIfNeeded()
-        let gutterRect = CGRect(
-            x: contentOffset.x,
-            y: contentOffset.y,
-            width: showLineNumbers ? gutterWidth : 0,
-            height: bounds.height
-        )
-        editorPalette.gutterBackground.setFill()
-        UIRectFill(gutterRect)
         super.draw(rect)
-
+        overlayDrawnLastPass = hasScrollingOverlays
+        guard overlayDrawnLastPass else { return }
         drawVirtualSelection()
         drawColumnSelection()
         drawMultiSelections()
         if showWhitespace { drawWhitespaceMarkers() }
+    }
 
-        guard showLineNumbers, let font = font else { return }
-        let visibleRect = CGRect(origin: contentOffset, size: bounds.size)
-            .insetBy(dx: 0, dy: -textContainerInset.top)
-        let glyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
+    /// Called by the gutter view with its context translated into this
+    /// view's content coordinates.
+    fileprivate func drawGutter(in band: CGRect) {
+        rebuildLineNumberCacheIfNeeded()
+        editorPalette.gutterBackground.setFill()
+        UIRectFill(band)
+
+        guard let font = font else { return }
+        let textLength = textStorage.length
+        let gutterWidth = band.width
+        let originX = band.minX
+        let containerRect = CGRect(
+            x: 0,
+            y: band.minY - textContainerInset.top * 2,
+            width: min(max(textContainer.size.width, 1), 1_000_000),
+            height: band.height + textContainerInset.top * 2
+        )
+        let glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        let numberFont = UIFont.monospacedDigitSystemFont(ofSize: max(font.pointSize - 2, 9), weight: .regular)
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: max(font.pointSize - 2, 9), weight: .regular),
+            .font: numberFont,
             .foregroundColor: editorPalette.gutterForeground
         ]
-
+        // Monospaced digits: one measurement sizes every number.
+        let digitSize = ("8" as NSString).size(withAttributes: attributes)
         layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { [weak self] rect, _, _, glyphRange, _ in
             guard let self else { return }
             let characterIndex = min(
                 self.layoutManager.characterIndexForGlyph(at: glyphRange.location),
-                (self.text as NSString).length
+                textLength
             )
             let insertion = self.cachedLineStarts.partitioningIndex { $0 >= characterIndex }
             let lineIndex: Int
@@ -2653,9 +2857,9 @@ final class LineNumberTextView: UITextView {
             // its fold control.
             if self.isLineHiddenByJSONFold(lineNumber) { return }
             let value = "\(lineNumber)" as NSString
-            let size = value.size(withAttributes: attributes)
+            let size = CGSize(width: digitSize.width * CGFloat(value.length), height: digitSize.height)
             let point = CGPoint(
-                x: self.contentOffset.x + self.gutterWidth - size.width - 7,
+                x: originX + gutterWidth - size.width - 7,
                 y: rect.minY + self.textContainerInset.top + (rect.height - size.height) / 2
             )
             value.draw(at: point, withAttributes: attributes)
@@ -2668,7 +2872,7 @@ final class LineNumberTextView: UITextView {
                     .foregroundColor: self.editorPalette.gutterForeground
                 ]
                 (symbol as NSString).draw(
-                    at: CGPoint(x: self.contentOffset.x + 3, y: point.y),
+                    at: CGPoint(x: originX + 3, y: point.y),
                     withAttributes: symbolAttributes
                 )
             }
@@ -3594,12 +3798,22 @@ final class LineNumberTextView: UITextView {
 
     private func rebuildLineNumberCacheIfNeeded() {
         guard !lineNumberCacheIsValid else { return }
+        // Scan the storage in place: `text` copies the whole document into a
+        // new String on every access, and this runs after each edit.
+        let source = textStorage.string as NSString
+        let length = source.length
         var starts = [0]
-        starts.reserveCapacity(max(1, (text as NSString).length / 40))
-        for (index, character) in text.utf16.enumerated() {
-            if character == 10 {
-                starts.append(index + 1)
+        starts.reserveCapacity(max(1, length / 40))
+        let chunk = 8_192
+        var buffer = [unichar](repeating: 0, count: chunk)
+        var location = 0
+        while location < length {
+            let count = min(chunk, length - location)
+            source.getCharacters(&buffer, range: NSRange(location: location, length: count))
+            for offset in 0..<count where buffer[offset] == 10 {
+                starts.append(location + offset + 1)
             }
+            location += count
         }
         cachedLineStarts = starts
         lineNumberCacheIsValid = true
@@ -3630,6 +3844,46 @@ private final class FoldGutterTapView: UIControl {
         super.endTracking(touch, with: event)
         guard let touch else { return }
         onTap?(touch.location(in: self))
+    }
+}
+
+/// Paints the line-number gutter for its owning text view. Pinned to the
+/// visible bounds; clicks pass through to the editor.
+private final class LineNumberGutterView: UIView {
+    weak var owner: LineNumberTextView?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let owner, let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.translateBy(x: -frame.minX, y: -frame.minY)
+        owner.isDrawingGutter = true
+        owner.drawGutter(in: frame)
+        owner.isDrawingGutter = false
+        context.restoreGState()
+    }
+}
+
+private final class GutterLayoutObserver: NSObject, NSLayoutManagerDelegate {
+    weak var owner: LineNumberTextView?
+
+    func layoutManager(
+        _ layoutManager: NSLayoutManager,
+        didCompleteLayoutFor textContainer: NSTextContainer?,
+        atEnd layoutFinishedFlag: Bool
+    ) {
+        owner?.textLayoutDidChange()
     }
 }
 

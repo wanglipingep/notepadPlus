@@ -228,7 +228,7 @@ enum ShortcutCategory: String, CaseIterable, Identifiable {
 enum ShortcutAction: String, CaseIterable, Identifiable {
     case newDocument, openDocument, saveDocument, saveAs, saveAll, closeDocument
     case find, findInFiles, replace
-    case undo, redo, cut, copy, paste, selectAll, selectNextOccurrence
+    case undo, redo, cut, copy, paste, selectAll, selectNextOccurrence, cycleIdentifierCase
     case duplicateLine, deleteLine, moveLineUp, moveLineDown, toggleComment, indent, outdent
     case goToLine, markdownPreview, toggleColumnMode, toggleSplitEditor, showFunctionList
     case nextTab, previousTab, duplicateTab
@@ -254,6 +254,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
         case .paste: .init(key: "v", modifiers: .command)
         case .selectAll: .init(key: "a", modifiers: .command)
         case .selectNextOccurrence: .init(key: "d", modifiers: .commandControl)
+        case .cycleIdentifierCase: .init(key: "u", modifiers: .commandShift)
         case .duplicateLine: .init(key: "d", modifiers: .command)
         case .deleteLine: .init(key: "l", modifiers: .commandShift)
         case .moveLineUp: .init(key: "u", modifiers: .commandOption)
@@ -297,6 +298,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
         case .paste: "粘贴"
         case .selectAll: "全选"
         case .selectNextOccurrence: "选择下一个匹配项"
+        case .cycleIdentifierCase: "驼峰转换"
         case .duplicateLine: "复制行"
         case .deleteLine: "删除行"
         case .moveLineUp: "上移行"
@@ -326,7 +328,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
         switch self {
         case .newDocument, .openDocument, .saveDocument, .saveAs, .saveAll, .closeDocument:
             .file
-        case .undo, .redo, .cut, .copy, .paste, .selectAll, .selectNextOccurrence:
+        case .undo, .redo, .cut, .copy, .paste, .selectAll, .selectNextOccurrence, .cycleIdentifierCase:
             .edit
         case .find, .findInFiles, .replace:
             .search

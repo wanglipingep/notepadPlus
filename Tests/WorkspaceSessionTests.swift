@@ -33,6 +33,33 @@ final class WorkspaceSessionTests: XCTestCase {
         return WorkspaceSessionSnapshot(documents: [document], activeID: document.id, groups: [group], selectedGroupID: group.id)
     }
 
+    func testRemovingDocumentsOrGroupsKeepsRecoverableHistory() throws {
+        let original = fixture()
+        let extra = fixture(title: "附件信息.txt").documents[0]
+        let full = WorkspaceSessionSnapshot(
+            documents: original.documents + [extra], activeID: original.activeID,
+            groups: original.groups, selectedGroupID: original.selectedGroupID
+        )
+        try archive.save(original)
+        XCTAssertTrue(archive.historyFiles().isEmpty)
+        try archive.save(full)
+        XCTAssertEqual(archive.historyFiles().count, 1)
+
+        // Two quick saves overwrite the single backup; history must still hold the removed entry.
+        try archive.save(original)
+        let ungrouped = WorkspaceSessionSnapshot(
+            documents: original.documents, activeID: original.activeID, groups: [], selectedGroupID: nil
+        )
+        try archive.save(ungrouped)
+        let removals = archive.historyFiles().filter { $0.lastPathComponent.contains("before-removal") }
+        XCTAssertEqual(removals.count, 2)
+        let snapshots = try removals.map {
+            try JSONDecoder().decode(WorkspaceSessionSnapshot.self, from: Data(contentsOf: $0))
+        }
+        XCTAssertTrue(snapshots.contains { $0.documents.contains { $0.id == extra.id } })
+        XCTAssertTrue(snapshots.contains { $0.groups == original.groups })
+    }
+
     func testLegacyDefaultsMigrationKeepsGroupsUnavailablePathsAndOriginalBookmarkBytes() throws {
         let session = fixture()
         let legacy = try JSONEncoder().encode(session)
