@@ -21,11 +21,21 @@ struct FindReplaceBar: View {
     @State private var currentMatch: NSRange?
     @State private var selectionScope: NSRange?
     @State private var scopeContent: String?
-    @State private var pendingCountWorkItem: DispatchWorkItem?
+    @State private var scopeSnapshotText: String?
+    @State private var matchesSignature: MatchesSignature?
+    @State private var searchTask: Task<Void, Never>?
     @State private var message = ""
     @State private var hasError = false
     @FocusState private var focusedField: Field?
     private enum Field { case query, replacement }
+
+    private struct MatchesSignature: Equatable {
+        let documentID: UUID
+        let contentRevision: UInt
+        let query: String
+        let options: SearchOptions
+        let scope: NSRange?
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -46,26 +56,39 @@ struct FindReplaceBar: View {
         .overlay(alignment: .bottom) { Divider() }
         .onAppear { prepareSearch() }
         .onChange(of: state.focusRequest) { _, _ in prepareSearch() }
-        .onChange(of: state.query) { _, _ in currentMatch = nil; scheduleCountUpdate() }
-        .onChange(of: state.options) { _, _ in currentMatch = nil; updateCount() }
-        .onChange(of: selectionScope) { _, _ in updateCount(clearMessage: false) }
+        .onChange(of: state.query) { _, _ in currentMatch = nil; scheduleCountUpdate(debounceMs: 120) }
+        .onChange(of: state.options) { _, _ in currentMatch = nil; scheduleCountUpdate(debounceMs: 0) }
+        .onChange(of: selectionScope) { _, newScope in
+            scopeSnapshotText = newScope != nil ? document.content : nil
+            scheduleCountUpdate(debounceMs: 0, clearMessage: false)
+        }
         .onChange(of: document.id) { _, _ in
             selectionScope = nil
             scopeContent = nil
+            scopeSnapshotText = nil
             currentMatch = nil
-            updateCount()
+            scheduleCountUpdate(debounceMs: 0)
         }
         .onChange(of: document.selection) { _, selection in
             if selection != currentMatch { currentMatch = nil }
         }
-        .onChange(of: document.content) { old, new in
-            if scopeContent != new { currentMatch = nil }
-            updateSelectionScope(from: old, to: new)
-            scheduleCountUpdate()
+        .onChange(of: document.contentRevision) { _, _ in
+            if selectionScope != nil {
+                let newText = document.content
+                if scopeContent != newText { currentMatch = nil }
+                if let oldText = scopeSnapshotText {
+                    updateSelectionScope(from: oldText, to: newText)
+                }
+                scopeSnapshotText = selectionScope != nil ? newText : nil
+            } else {
+                currentMatch = nil
+            }
+            scheduleCountUpdate(debounceMs: 160, clearMessage: false)
         }
         .onKeyPress(.escape) { isPresented = false; return .handled }
         .onDisappear {
-            pendingCountWorkItem?.cancel()
+            searchTask?.cancel()
+            searchTask = nil
             NotificationCenter.default.post(
                 name: .editorSearchHighlightsChanged,
                 object: SearchHighlightRequest(documentID: document.id, ranges: [])
@@ -87,10 +110,10 @@ struct FindReplaceBar: View {
                 }
             Button {
                 fillQueryFromSelection()
-                updateCount()
+                scheduleCountUpdate(debounceMs: 0)
                 focusedField = .query
             } label: { Image(systemName: "text.cursor") }
-            .disabled(selectedText == nil)
+            .disabled(!hasSelection)
             .accessibilityLabel("选中文本用于查找")
             .help("选中文本用于查找")
             Text(matchStatus)
@@ -135,7 +158,7 @@ struct FindReplaceBar: View {
             } label: {
                 Label("选中文本作为替换", systemImage: "text.badge.plus")
             }
-            .buttonStyle(.bordered).disabled(selectedText == nil)
+            .buttonStyle(.bordered).disabled(!hasSelection)
             .help("先在编辑器中选中文字，再点击此按钮；特殊字符会按原文替换")
             Button("替换", action: replaceCurrent)
                 .buttonStyle(.bordered).disabled(state.query.isEmpty || hasError)
@@ -192,7 +215,7 @@ struct FindReplaceBar: View {
                 get: { selectionScope != nil },
                 set: { selectionScope = $0 ? validSelection : nil }
             ))
-            .disabled(selectionScope == nil && selectedText == nil)
+            .disabled(selectionScope == nil && !hasSelection)
             .help("先选中要处理的区域再开启；查找、计数、标记和替换限定在该区域内")
             if state.options.regularExpression {
                 Toggle("点号匹配换行", isOn: $state.options.dotMatchesNewline)
@@ -202,18 +225,34 @@ struct FindReplaceBar: View {
     }
 
     private var validSelection: NSRange? {
-        let length = (document.content as NSString).length
+        let length = document.utf16Length
         let range = document.selection
         guard range.location != NSNotFound, range.location >= 0, range.location < length, range.length > 0 else { return nil }
         return NSRange(location: range.location, length: min(range.length, length - range.location))
+    }
+
+    private var hasSelection: Bool {
+        validSelection != nil
     }
 
     private var selectedText: String? {
         validSelection.map { (document.content as NSString).substring(with: $0) }
     }
 
+    private var currentSignature: MatchesSignature {
+        MatchesSignature(
+            documentID: document.id,
+            contentRevision: document.contentRevision,
+            query: state.query,
+            options: state.options,
+            scope: selectionScope
+        )
+    }
+
     private func fillQueryFromSelection() {
-        guard let text = selectedText else { return }
+        // Avoid filling the Find box with a megabyte Select-All buffer.
+        guard let range = validSelection, range.length <= 10_000 else { return }
+        let text = (document.content as NSString).substring(with: range)
         if state.options.regularExpression {
             state.query = NSRegularExpression.escapedPattern(for: text)
         } else if state.options.mode == .extended || text.contains(where: \.isNewline) {
@@ -228,22 +267,83 @@ struct FindReplaceBar: View {
         // Cmd+H preserves the query, allowing a different selection to supply
         // the replacement through the explicit selection button.
         if !state.focusesReplacement || state.query.isEmpty { fillQueryFromSelection() }
-        updateCount()
+        scheduleCountUpdate(debounceMs: 0)
         DispatchQueue.main.async {
             focusedField = state.focusesReplacement ? .replacement : .query
         }
     }
 
-    private func updateCount(clearMessage: Bool = true) {
-        pendingCountWorkItem?.cancel()
+    private func scheduleCountUpdate(debounceMs: Int, clearMessage: Bool = true) {
+        searchTask?.cancel()
+        let signature = currentSignature
+        let text = document.content
+        let docID = document.id
+        let query = state.query
+        let options = state.options
+        let scope = selectionScope
+        let activeMatch = currentMatch
+
+        if query.isEmpty {
+            matches = []
+            matchesSignature = signature
+            hasError = false
+            if clearMessage { message = "" }
+            NotificationCenter.default.post(
+                name: .editorSearchHighlightsChanged,
+                object: SearchHighlightRequest(documentID: docID, ranges: [], currentRange: nil)
+            )
+            return
+        }
+
+        searchTask = Task {
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+            }
+            guard !Task.isCancelled else { return }
+            let outcome: Result<[NSRange], Error> = await Task.detached(priority: .userInitiated) {
+                Result { try SearchEngine.matches(in: text, query: query, options: options, in: scope) }
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard self.currentSignature == signature else { return }
+                switch outcome {
+                case .success(let found):
+                    self.matches = found
+                    self.matchesSignature = signature
+                    self.hasError = false
+                    if clearMessage { self.message = "" }
+                case .failure(let error):
+                    self.matches = []
+                    self.matchesSignature = signature
+                    self.hasError = true
+                    self.message = "正则表达式无效：\(error.localizedDescription)"
+                }
+                NotificationCenter.default.post(
+                    name: .editorSearchHighlightsChanged,
+                    object: SearchHighlightRequest(
+                        documentID: docID,
+                        ranges: self.matches,
+                        currentRange: activeMatch
+                    )
+                )
+            }
+        }
+    }
+
+    private func ensureMatchesUpToDateSync(clearMessage: Bool = true) {
+        let signature = currentSignature
+        guard matchesSignature != signature else { return }
+        searchTask?.cancel()
         do {
             matches = try SearchEngine.matches(
                 in: document.content, query: state.query, options: state.options, in: selectionScope
             )
+            matchesSignature = signature
             hasError = false
             if clearMessage { message = "" }
         } catch {
             matches = []
+            matchesSignature = signature
             hasError = true
             message = "正则表达式无效：\(error.localizedDescription)"
         }
@@ -257,15 +357,58 @@ struct FindReplaceBar: View {
         )
     }
 
-    private func scheduleCountUpdate() {
-        pendingCountWorkItem?.cancel()
-        let work = DispatchWorkItem { updateCount(clearMessage: false) }
-        pendingCountWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    private func indexOfMatch(equalTo selection: NSRange) -> Int? {
+        var low = 0
+        var high = matches.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if matches[mid].location < selection.location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        var idx = low
+        while idx < matches.count, matches[idx].location == selection.location {
+            let candidate = matches[idx]
+            if candidate == selection && (candidate.length > 0 || currentMatch == candidate) {
+                return idx
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    private func firstMatchIndex(atOrAfter location: Int) -> Int? {
+        var low = 0
+        var high = matches.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if matches[mid].location < location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low < matches.count ? low : nil
+    }
+
+    private func lastMatchIndex(before location: Int) -> Int? {
+        var low = 0
+        var high = matches.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if matches[mid].location < location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low > 0 ? low - 1 : nil
     }
 
     private var matchStatus: String {
-        let index = matches.firstIndex(where: { $0 == document.selection && ($0.length > 0 || currentMatch == $0) })
+        let index = indexOfMatch(equalTo: document.selection)
         return "\(index.map { $0 + 1 } ?? 0) / \(matches.count)"
     }
 
@@ -273,14 +416,6 @@ struct FindReplaceBar: View {
         currentMatch = range
         document.selection = range
         SearchRevealStore.shared.set(range, for: document.id)
-        NotificationCenter.default.post(
-            name: .editorSearchHighlightsChanged,
-            object: SearchHighlightRequest(
-                documentID: document.id,
-                ranges: matches,
-                currentRange: range
-            )
-        )
         NotificationCenter.default.post(
             name: .editorSearchRevealSelection,
             object: SearchSelectionRequest(documentID: document.id, selection: range)
@@ -298,22 +433,20 @@ struct FindReplaceBar: View {
     private func findPrevious() { navigate(forward: false) }
 
     private func navigate(forward: Bool) {
-        updateCount()
+        ensureMatchesUpToDateSync()
         guard !matches.isEmpty else {
             if !hasError { message = "未找到匹配内容" }
             return
         }
-        let current = matches.firstIndex(where: {
-            $0 == document.selection && ($0.length > 0 || currentMatch == $0)
-        })
+        let current = indexOfMatch(equalTo: document.selection)
         let index: Int?
         if let current {
             let adjacent = current + (forward ? 1 : -1)
             index = matches.indices.contains(adjacent) ? adjacent : nil
         } else if forward {
-            index = matches.firstIndex(where: { $0.location >= NSMaxRange(document.selection) })
+            index = firstMatchIndex(atOrAfter: NSMaxRange(document.selection))
         } else {
-            index = matches.lastIndex(where: { $0.location < document.selection.location })
+            index = lastMatchIndex(before: document.selection.location)
         }
         if let index {
             reveal(matches[index])
@@ -326,11 +459,10 @@ struct FindReplaceBar: View {
     }
 
     private func replaceCurrent() {
-        updateCount()
+        ensureMatchesUpToDateSync()
         guard !hasError else { return }
-        guard let target = matches.first(where: {
-            $0 == document.selection && ($0.length > 0 || currentMatch == $0)
-        }) else { findNext(); return }
+        guard let idx = indexOfMatch(equalTo: document.selection) else { findNext(); return }
+        let target = matches[idx]
         do {
             let result = try SearchEngine.replaceMatch(
                 in: document.content, range: target, query: state.query,
@@ -339,14 +471,15 @@ struct FindReplaceBar: View {
             if result.text != document.content {
                 updateSelectionScope(from: document.content, to: result.text)
                 scopeContent = result.text
+                scopeSnapshotText = selectionScope != nil ? result.text : nil
                 commitReplacement(result.text, selection: NSRange(location: NSMaxRange(result.replacementRange), length: 0))
             }
             document.selection = NSRange(location: NSMaxRange(result.replacementRange), length: 0)
             currentMatch = nil
-            updateCount()
+            ensureMatchesUpToDateSync()
             let end = document.selection.location
-            if let next = matches.first(where: { target.length == 0 ? $0.location > end : $0.location >= end }) {
-                reveal(next)
+            if let nextIdx = firstMatchIndex(atOrAfter: target.length == 0 ? end + 1 : end) {
+                reveal(matches[nextIdx])
             } else if state.wrapAround, let first = matches.first {
                 reveal(first)
             }
@@ -358,7 +491,7 @@ struct FindReplaceBar: View {
     }
 
     private func replaceAll() {
-        updateCount()
+        ensureMatchesUpToDateSync()
         guard !hasError else { return }
         do {
             let result = try SearchEngine.replaceAll(
@@ -366,15 +499,16 @@ struct FindReplaceBar: View {
                 options: state.options, in: selectionScope
             )
             if result.text != document.content {
-                let delta = (result.text as NSString).length - (document.content as NSString).length
+                let delta = (result.text as NSString).length - document.utf16Length
                 if let range = selectionScope {
                     selectionScope = NSRange(location: range.location, length: max(0, range.length + delta))
                 }
                 scopeContent = result.text
+                scopeSnapshotText = selectionScope != nil ? result.text : nil
                 commitReplacement(result.text, selection: selectionScope ?? NSRange(location: 0, length: 0))
             }
             currentMatch = nil
-            updateCount()
+            scheduleCountUpdate(debounceMs: 0, clearMessage: false)
             message = "已替换 \(result.count) 处"
         } catch {
             hasError = true

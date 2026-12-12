@@ -126,7 +126,10 @@ struct ExternalFileChange: Identifiable {
 
 @MainActor
 final class WorkspaceStore: ObservableObject {
-    @Published private(set) var documents: [EditorDocument] = []
+    @Published private(set) var documents: [EditorDocument] = [] {
+        didSet { documentIDSet = Set(documents.map(\.id)) }
+    }
+    private var documentIDSet: Set<UUID> = []
     @Published var activeDocumentID: UUID?
     @Published var isFindBarPresented = false
     let findReplaceState = FindReplaceState()
@@ -146,7 +149,10 @@ final class WorkspaceStore: ObservableObject {
     /// File reads and text decoding are performed off the main actor so a
     /// large document cannot block the editor window while it is opening.
     private var loadingFileURLs: Set<URL> = []
-    @Published private(set) var documentGroups: [DocumentGroup] = []
+    @Published private(set) var documentGroups: [DocumentGroup] = [] {
+        didSet { cachedGroupHierarchy = nil }
+    }
+    private var cachedGroupHierarchy: GroupHierarchy?
     @Published var selectedGroupID: UUID?
     @Published var isBottomPanelPresented = false
     @Published var bottomPanelMode: BottomPanelMode = .search
@@ -155,6 +161,8 @@ final class WorkspaceStore: ObservableObject {
     @Published var workspaceSearchOptions = SearchOptions()
     @Published var workspaceSearchScope: SearchScope = .allOpenDocuments
     @Published private(set) var workspaceSearchResults: [WorkspaceSearchResult] = []
+    @Published private(set) var isSearchingWorkspace = false
+    private var workspaceSearchTask: Task<Void, Never>?
     @Published var isSplitEditorPresented = false
     @Published var secondaryDocumentID: UUID?
     @Published var errorMessage: String?
@@ -172,7 +180,9 @@ final class WorkspaceStore: ObservableObject {
     private var autosaveTasks: [UUID: Task<Void, Never>] = [:]
     private var recoveryPersistenceTasks: [UUID: Task<Void, Never>] = [:]
     private var sessionPersistenceTask: Task<Void, Never>?
+    private let persistenceQueue = DispatchQueue(label: "com.notepadplus.workspace.persistence", qos: .utility)
     private var fileMonitorTimer: ForegroundTimer?
+    private var isPollingFileChanges = false
     private var fileSignatures: [UUID: FileSignature] = [:]
     /// Extra changes waiting while an alert is already on screen. A single
     /// `@Published` slot would otherwise drop subsequent documents.
@@ -208,7 +218,7 @@ final class WorkspaceStore: ObservableObject {
         key: sessionKey
     )
 
-    private struct FileSignature: Equatable {
+    private struct FileSignature: Equatable, Sendable {
         let modified: Date?
         let size: Int64?
         let resourceIdentifier: String?
@@ -268,7 +278,7 @@ final class WorkspaceStore: ObservableObject {
         // A representable can be dismantled one run-loop turn after a tab is
         // closed. Ignore that final callback so a closed document cannot
         // repopulate the in-memory viewport cache.
-        guard documents.contains(where: { $0.id == document.id }) else { return }
+        guard documentIDSet.contains(document.id) else { return }
         document.scrollOffset = offset
         documentScrollOffsets[document.id] = offset
     }
@@ -306,7 +316,38 @@ final class WorkspaceStore: ObservableObject {
         activeDocumentID = document.id
         selectedGroupID = document.groupID
         isMarkdownPreviewPresented = false
-        persistSession()
+        loadDeferredDocumentIfNeeded(document)
+        persistSession(writeRecoverySnapshots: false)
+    }
+
+    private func loadDeferredDocumentIfNeeded(_ document: EditorDocument) {
+        guard document.needsDeferredDiskLoad, !document.isLoadingFromDisk, let url = document.fileURL else { return }
+        document.isLoadingFromDisk = true
+        let scoped = documentSecurityScopedURLs[document.id] ?? url
+        let docID = document.id
+        Task { [weak self, weak document] in
+            let outcome: Result<EditorDocument.DecodedFile, Error> = await Task.detached(priority: .userInitiated) {
+                let granted = scoped.startAccessingSecurityScopedResource()
+                defer { if granted { scoped.stopAccessingSecurityScopedResource() } }
+                return Result {
+                    let data = try Data(contentsOf: scoped, options: [.mappedIfSafe])
+                    return try EditorDocument.decode(data)
+                }
+            }.value
+            guard let self, let document, self.documentIDSet.contains(docID) else { return }
+            document.isLoadingFromDisk = false
+            switch outcome {
+            case .success(let decoded):
+                document.applyDiskMetadata(encoding: decoded.encoding, lineEnding: decoded.lineEnding)
+                document.updateFromDisk(decoded.text)
+                document.fileAccessError = nil
+                self.updateFileSignature(for: document)
+                NotificationCenter.default.post(name: .editorExternalContentReloaded, object: document.id)
+            case .failure(let error):
+                document.needsDeferredDiskLoad = false
+                document.fileAccessError = error.localizedDescription
+            }
+        }
     }
 
     func activateNextDocument(forward: Bool) {
@@ -596,7 +637,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func save(_ document: EditorDocument, to destination: URL? = nil) throws {
-        guard document.fileAccessError == nil else {
+        guard document.fileAccessError == nil, !document.needsDeferredDiskLoad else {
             fileAccessRecoveryURL = document.fileURL
             throw CocoaError(.fileReadNoPermission, userInfo: [
                 NSLocalizedDescriptionKey: preferences.tr("请先重新授权并载入文件，再保存。", "Reauthorize and load this file before saving.")
@@ -680,45 +721,69 @@ final class WorkspaceStore: ObservableObject {
         fileMonitorTimer?.invalidate()
         // External edits made while NotepadPlus is in the background are
         // picked up by the poll that runs on activation.
-        fileMonitorTimer = ForegroundTimer(interval: 1.0) { [weak self] in
+        fileMonitorTimer = ForegroundTimer(interval: 1.5) { [weak self] in
             self?.pollFileChanges()
         }
         documents.forEach { updateFileSignature(for: $0) }
     }
 
     private func pollFileChanges() {
-        for document in documents {
-            guard document.fileURL != nil, document.fileAccessError == nil else { continue }
-            let current = fileSignature(for: document.fileURL, documentID: document.id)
-            guard let previous = fileSignatures[document.id] else {
-                fileSignatures[document.id] = current
-                continue
-            }
-            guard current != previous else { continue }
-
-            if let until = suppressExternalChangeUntil[document.id], until > Date() {
-                // Absorb our own write's mtime update without prompting.
-                fileSignatures[document.id] = current
-                continue
-            }
-
-            // Keep the previous signature until the user answers so a missed
-            // or dismissed alert can still be re-detected on the next poll.
-            enqueueExternalFileChange(
-                ExternalFileChange(
-                    id: UUID(),
-                    documentID: document.id,
-                    fileName: document.fileURL?.lastPathComponent ?? document.title,
-                    isDirty: document.isDirty
-                )
+        guard !isPollingFileChanges else { return }
+        struct ProbeItem: Sendable {
+            let documentID: UUID
+            let url: URL
+            let previous: FileSignature?
+            let suppressUntil: Date?
+        }
+        let items: [ProbeItem] = documents.compactMap { document in
+            guard let fileURL = document.fileURL,
+                  document.fileAccessError == nil,
+                  !document.needsDeferredDiskLoad else { return nil }
+            let probe = documentSecurityScopedURLs[document.id] ?? fileURL
+            return ProbeItem(
+                documentID: document.id,
+                url: probe,
+                previous: fileSignatures[document.id],
+                suppressUntil: suppressExternalChangeUntil[document.id]
             )
-            // Advance the baseline only after we have queued a prompt, so
-            // repeated polls of the same on-disk revision do not spam.
-            fileSignatures[document.id] = current
-            // Stop autosave from overwriting the external revision while the
-            // user is still deciding whether to reload.
-            autosaveTasks[document.id]?.cancel()
-            autosaveTasks[document.id] = nil
+        }
+        guard !items.isEmpty else { return }
+        isPollingFileChanges = true
+
+        Task { [weak self] in
+            let results: [(UUID, FileSignature?)] = await Task.detached(priority: .utility) {
+                items.map { item in
+                    (item.documentID, Self.readFileSignature(at: item.url))
+                }
+            }.value
+
+            guard let self else { return }
+            self.isPollingFileChanges = false
+            let now = Date()
+            for (docID, current) in results {
+                guard let document = self.documents.first(where: { $0.id == docID }),
+                      document.fileAccessError == nil else { continue }
+                guard let previous = self.fileSignatures[docID] else {
+                    self.fileSignatures[docID] = current
+                    continue
+                }
+                guard current != previous else { continue }
+                if let until = self.suppressExternalChangeUntil[docID], until > now {
+                    self.fileSignatures[docID] = current
+                    continue
+                }
+                self.enqueueExternalFileChange(
+                    ExternalFileChange(
+                        id: UUID(),
+                        documentID: docID,
+                        fileName: document.fileURL?.lastPathComponent ?? document.title,
+                        isDirty: document.isDirty
+                    )
+                )
+                self.fileSignatures[docID] = current
+                self.autosaveTasks[docID]?.cancel()
+                self.autosaveTasks[docID] = nil
+            }
         }
     }
 
@@ -759,11 +824,11 @@ final class WorkspaceStore: ObservableObject {
 
     private func fileSignature(for url: URL?, documentID: UUID? = nil) -> FileSignature? {
         guard let url else { return nil }
-        // Prefer the long-lived security-scoped URL retained for this document;
-        // a bare bookmark URL often fails resourceValues under sandbox without
-        // an active access grant, which silently disabled change detection.
         let scoped = documentID.flatMap { documentSecurityScopedURLs[$0] }
-        let probe = scoped ?? url
+        return Self.readFileSignature(at: scoped ?? url)
+    }
+
+    private nonisolated static func readFileSignature(at probe: URL) -> FileSignature? {
         let granted = probe.startAccessingSecurityScopedResource()
         defer { if granted { probe.stopAccessingSecurityScopedResource() } }
         let values = try? probe.resourceValues(forKeys: [
@@ -801,20 +866,58 @@ final class WorkspaceStore: ObservableObject {
             return
         }
         schedulePersistence(for: document)
-        guard preferences.autoSave, document.fileURL != nil, document.isDirty else { return }
+        guard preferences.autoSave, document.fileURL != nil, document.isDirty, !document.needsDeferredDiskLoad else { return }
         autosaveTasks[document.id]?.cancel()
         autosaveTasks[document.id] = Task { [weak self, weak document] in
             try? await Task.sleep(for: .seconds(1.2))
-            guard !Task.isCancelled, let self, let document, document.isDirty else { return }
+            guard !Task.isCancelled, let self, let document, document.isDirty, !document.needsDeferredDiskLoad else { return }
             if self.externalFileChange?.documentID == document.id { return }
-            do {
-                try self.save(document)
-            } catch {
-                self.errorMessage = self.preferences.tr(
-                    "自动保存失败：\(error.localizedDescription)",
-                    "Autosave failed: \(error.localizedDescription)"
-                )
+            await self.autosaveOffMainThread(document)
+        }
+    }
+
+    private func autosaveOffMainThread(_ document: EditorDocument) async {
+        guard document.fileAccessError == nil,
+              !document.needsDeferredDiskLoad,
+              let url = document.fileURL else { return }
+        let revision = document.contentRevision
+        let content = document.content
+        let lineEnding = document.lineEnding
+        let encoding = document.encoding.stringEncoding
+        let probeURL = documentSecurityScopedURLs[document.id] ?? url
+        let docID = document.id
+
+        let outcome: Result<FileSignature?, Error> = await Task.detached(priority: .utility) {
+            let granted = probeURL.startAccessingSecurityScopedResource()
+            defer { if granted { probeURL.stopAccessingSecurityScopedResource() } }
+            return Result {
+                let output = lineEnding == .lf
+                    ? content
+                    : content.replacingOccurrences(of: "\n", with: lineEnding.sequence)
+                guard let data = output.data(using: encoding) else {
+                    throw CocoaError(.fileWriteInapplicableStringEncoding)
+                }
+                try data.write(to: url, options: .atomic)
+                return Self.readFileSignature(at: probeURL)
             }
+        }.value
+
+        guard documentIDSet.contains(docID) else { return }
+        switch outcome {
+        case .success(let signature):
+            if document.contentRevision == revision {
+                document.markSaved()
+            }
+            fileSignatures[docID] = signature
+            suppressExternalChangeUntil[docID] = Date().addingTimeInterval(2.5)
+            persistenceQueue.async { [scratchRecoveryStore = self.scratchRecoveryStore] in
+                scratchRecoveryStore.remove(id: docID)
+            }
+        case .failure(let error):
+            errorMessage = preferences.tr(
+                "自动保存失败：\(error.localizedDescription)",
+                "Autosave failed: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -825,7 +928,7 @@ final class WorkspaceStore: ObservableObject {
         sessionPersistenceTask = nil
         for task in recoveryPersistenceTasks.values { task.cancel() }
         recoveryPersistenceTasks.removeAll()
-        persistSession()
+        persistSession(writeRecoverySnapshots: true, sync: true)
     }
 
     func apply(_ transformation: TextTransformation, to document: EditorDocument) {
@@ -895,7 +998,12 @@ final class WorkspaceStore: ObservableObject {
     }
 
     var groupHierarchy: GroupHierarchy {
-        GroupHierarchy(documentGroups.map { WorkspaceSessionGroup(id: $0.id, name: $0.name, color: $0.color.rawValue, parentID: $0.parentID) })
+        if let cachedGroupHierarchy { return cachedGroupHierarchy }
+        let built = GroupHierarchy(documentGroups.map {
+            WorkspaceSessionGroup(id: $0.id, name: $0.name, color: $0.color.rawValue, parentID: $0.parentID)
+        })
+        cachedGroupHierarchy = built
+        return built
     }
 
     func moveDocumentGroup(_ group: DocumentGroup, to parentID: UUID?) {
@@ -1024,6 +1132,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func searchWorkspace(in range: NSRange? = nil) {
+        workspaceSearchTask?.cancel()
         switch workspaceSearchScope {
         case .currentDocument:
             searchCurrentDocument(in: range)
@@ -1034,61 +1143,150 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    private nonisolated static func buildSearchResults(
+        in text: String,
+        query: String,
+        options: SearchOptions,
+        range: NSRange? = nil,
+        fileURL: URL,
+        documentID: UUID?,
+        limit: Int
+    ) throws -> (results: [WorkspaceSearchResult], allMatches: [NSRange]) {
+        let matches = try SearchEngine.matches(in: text, query: query, options: options, in: range)
+        guard !matches.isEmpty else { return ([], []) }
+        let lineIndex = LineStartIndex(text: text)
+        let nsText = text as NSString
+        var results: [WorkspaceSearchResult] = []
+        let count = min(matches.count, limit)
+        results.reserveCapacity(count)
+        for i in 0..<count {
+            let match = matches[i]
+            let position = lineIndex.lineAndColumn(atUTF16Location: match.location)
+            let lineRange = lineIndex.fullLineRange(atZeroBasedLine: position.line - 1)
+            let clippedRange = NSRange(location: lineRange.location, length: min(lineRange.length, 400))
+            let rawLine = nsText.substring(with: clippedRange)
+            let snippet = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippetMatches = (try? SearchEngine.matches(in: snippet, query: query, options: options)) ?? []
+            results.append(WorkspaceSearchResult(
+                fileURL: fileURL,
+                documentID: documentID,
+                line: position.line,
+                column: position.column,
+                snippet: snippet,
+                selection: match,
+                snippetMatches: snippetMatches
+            ))
+        }
+        return (results, matches)
+    }
+
     private func searchCurrentDocument(in range: NSRange? = nil) {
         guard let document = activeDocument else { workspaceSearchResults = []; return }
-        do {
-            let matches = try SearchEngine.matches(in: document.content, query: workspaceSearchQuery, options: workspaceSearchOptions, in: range)
-            publishSearchHighlights(for: document, ranges: matches)
-            let nsText = document.content as NSString
-            let displayURL = document.fileURL ?? URL(fileURLWithPath: document.title)
-            workspaceSearchResults = matches.prefix(1_000).map { match in
-                let position = TextStatistics.lineAndColumn(in: document.content, utf16Location: match.location)
-                let snippet = nsText.substring(with: nsText.lineRange(for: match)).trimmingCharacters(in: .whitespacesAndNewlines)
-                let snippetMatches = (try? SearchEngine.matches(in: snippet, query: workspaceSearchQuery, options: workspaceSearchOptions)) ?? []
-                return WorkspaceSearchResult(fileURL: displayURL, documentID: document.id, line: position.line, column: position.column, snippet: snippet, selection: match, snippetMatches: snippetMatches)
-            }
-            showBottomPanel(.search)
-        } catch {
+        let query = workspaceSearchQuery
+        let options = workspaceSearchOptions
+        guard !query.isEmpty else {
             workspaceSearchResults = []
-            errorMessage = preferences.tr("搜索失败：\(error.localizedDescription)", "Search failed: \(error.localizedDescription)")
+            publishSearchHighlights(for: document, ranges: [])
+            return
+        }
+        let text = document.content
+        let displayURL = document.fileURL ?? URL(fileURLWithPath: document.title)
+        let docID = document.id
+        isSearchingWorkspace = true
+        showBottomPanel(.search)
+
+        workspaceSearchTask = Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try Self.buildSearchResults(
+                        in: text,
+                        query: query,
+                        options: options,
+                        range: range,
+                        fileURL: displayURL,
+                        documentID: docID,
+                        limit: 1_000
+                    )
+                }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.isSearchingWorkspace = false
+            switch outcome {
+            case .success(let built):
+                self.workspaceSearchResults = built.results
+                if let liveDoc = self.documents.first(where: { $0.id == docID }) {
+                    self.publishSearchHighlights(for: liveDoc, ranges: built.allMatches)
+                }
+            case .failure(let error):
+                self.workspaceSearchResults = []
+                self.errorMessage = self.preferences.tr("搜索失败：\(error.localizedDescription)", "Search failed: \(error.localizedDescription)")
+            }
         }
     }
 
     private func searchOpenDocuments() {
-        guard !workspaceSearchQuery.isEmpty else {
+        let query = workspaceSearchQuery
+        let options = workspaceSearchOptions
+        guard !query.isEmpty else {
             workspaceSearchResults = []
             if let activeDocument { publishSearchHighlights(for: activeDocument, ranges: []) }
             return
         }
-        do {
-            var results: [WorkspaceSearchResult] = []
-            for document in documents {
-                guard results.count < 1_000 else { break }
-                let matches = try SearchEngine.matches(in: document.content, query: workspaceSearchQuery, options: workspaceSearchOptions)
-                let nsText = document.content as NSString
-                let displayURL = document.fileURL ?? URL(fileURLWithPath: document.title)
-                for match in matches {
-                    guard results.count < 1_000 else { break }
-                    let position = TextStatistics.lineAndColumn(in: document.content, utf16Location: match.location)
-                    let snippet = nsText.substring(with: nsText.lineRange(for: match)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let snippetMatches = (try? SearchEngine.matches(in: snippet, query: workspaceSearchQuery, options: workspaceSearchOptions)) ?? []
-                    results.append(WorkspaceSearchResult(fileURL: displayURL, documentID: document.id, line: position.line, column: position.column, snippet: snippet, selection: match, snippetMatches: snippetMatches))
+        struct DocSnapshot: Sendable {
+            let id: UUID
+            let url: URL
+            let text: String
+        }
+        let snapshots = documents.map { doc in
+            DocSnapshot(id: doc.id, url: doc.fileURL ?? URL(fileURLWithPath: doc.title), text: doc.content)
+        }
+        let activeID = activeDocumentID
+        isSearchingWorkspace = true
+        showBottomPanel(.search)
+
+        workspaceSearchTask = Task { [weak self] in
+            let outcome: Result<([WorkspaceSearchResult], [NSRange]), Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    var results: [WorkspaceSearchResult] = []
+                    var activeMatches: [NSRange] = []
+                    for doc in snapshots {
+                        if Task.isCancelled { break }
+                        let remaining = 1_000 - results.count
+                        let isActive = doc.id == activeID
+                        guard remaining > 0 || isActive else { continue }
+                        let built = try Self.buildSearchResults(
+                            in: doc.text,
+                            query: query,
+                            options: options,
+                            fileURL: doc.url,
+                            documentID: doc.id,
+                            limit: max(0, remaining)
+                        )
+                        if remaining > 0 { results.append(contentsOf: built.results) }
+                        if isActive { activeMatches = built.allMatches }
+                    }
+                    return (results, activeMatches)
                 }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.isSearchingWorkspace = false
+            switch outcome {
+            case .success(let (results, activeMatches)):
+                self.workspaceSearchResults = results
+                if let activeID, let activeDoc = self.documents.first(where: { $0.id == activeID }) {
+                    self.publishSearchHighlights(for: activeDoc, ranges: activeMatches)
+                }
+            case .failure(let error):
+                self.workspaceSearchResults = []
+                self.errorMessage = self.preferences.tr("搜索失败：\(error.localizedDescription)", "Search failed: \(error.localizedDescription)")
             }
-            workspaceSearchResults = results
-            if let activeDocument {
-                let activeMatches = try SearchEngine.matches(in: activeDocument.content, query: workspaceSearchQuery, options: workspaceSearchOptions)
-                publishSearchHighlights(for: activeDocument, ranges: activeMatches)
-            }
-            showBottomPanel(.search)
-        } catch {
-            workspaceSearchResults = []
-            errorMessage = preferences.tr("搜索失败：\(error.localizedDescription)", "Search failed: \(error.localizedDescription)")
         }
     }
 
     private func searchFolderWorkspace() {
-        guard !workspaceSearchQuery.isEmpty else {
+        let query = workspaceSearchQuery
+        let options = workspaceSearchOptions
+        guard !query.isEmpty else {
             workspaceSearchResults = []
             if let activeDocument { publishSearchHighlights(for: activeDocument, ranges: []) }
             return
@@ -1099,48 +1297,60 @@ final class WorkspaceStore: ObservableObject {
             return
         }
 
-        var results: [WorkspaceSearchResult] = []
-        do {
-            for url in workspaceFiles {
-                guard results.count < 1_000 else { break }
-                let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-                guard (values?.fileSize ?? 0) <= 4_000_000 else { continue }
-                let data = try Data(contentsOf: url)
-                guard let decoded = try? EditorDocument.decode(data) else { continue }
-                let text = decoded.text
-                let matches = try SearchEngine.matches(
-                    in: text,
-                    query: workspaceSearchQuery,
-                    options: workspaceSearchOptions
-                )
-                let nsText = text as NSString
-                for match in matches {
-                    guard results.count < 1_000 else { break }
-                    let position = TextStatistics.lineAndColumn(in: text, utf16Location: match.location)
-                    let lineRange = nsText.lineRange(for: match)
-                    let snippet = nsText.substring(with: lineRange)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let snippetMatches = (try? SearchEngine.matches(in: snippet, query: workspaceSearchQuery, options: workspaceSearchOptions)) ?? []
-                    results.append(WorkspaceSearchResult(
-                        fileURL: url,
-                        documentID: documents.first(where: { $0.fileURL?.standardizedFileURL == url.standardizedFileURL })?.id,
-                        line: position.line,
-                        column: position.column,
-                        snippet: snippet,
-                        selection: match,
-                        snippetMatches: snippetMatches
-                    ))
+        let files = workspaceFiles
+        let docIDByPath: [String: UUID] = Dictionary(
+            documents.compactMap { doc -> (String, UUID)? in
+                guard let path = doc.fileURL?.standardizedFileURL.path else { return nil }
+                return (path, doc.id)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let activeSnapshot: (id: UUID, content: String)? = activeDocument.map { ($0.id, $0.content) }
+        isSearchingWorkspace = true
+        showBottomPanel(.search)
+
+        workspaceSearchTask = Task { [weak self] in
+            let outcome: Result<([WorkspaceSearchResult], [NSRange]), Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    var results: [WorkspaceSearchResult] = []
+                    for url in files {
+                        if Task.isCancelled || results.count >= 1_000 { break }
+                        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+                        guard (values?.fileSize ?? 0) <= 4_000_000 else { continue }
+                        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                              let decoded = try? EditorDocument.decode(data) else { continue }
+                        let remaining = 1_000 - results.count
+                        let built = try Self.buildSearchResults(
+                            in: decoded.text,
+                            query: query,
+                            options: options,
+                            fileURL: url,
+                            documentID: docIDByPath[url.standardizedFileURL.path],
+                            limit: remaining
+                        )
+                        results.append(contentsOf: built.results)
+                    }
+                    let activeMatches: [NSRange]
+                    if let activeSnapshot {
+                        activeMatches = try SearchEngine.matches(in: activeSnapshot.content, query: query, options: options)
+                    } else {
+                        activeMatches = []
+                    }
+                    return (results, activeMatches)
                 }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.isSearchingWorkspace = false
+            switch outcome {
+            case .success(let (results, activeMatches)):
+                self.workspaceSearchResults = results
+                if let activeSnapshot, let liveDoc = self.documents.first(where: { $0.id == activeSnapshot.id }) {
+                    self.publishSearchHighlights(for: liveDoc, ranges: activeMatches)
+                }
+            case .failure(let error):
+                self.workspaceSearchResults = []
+                self.errorMessage = self.preferences.tr("搜索失败：\(error.localizedDescription)", "Search failed: \(error.localizedDescription)")
             }
-            workspaceSearchResults = results
-            if let activeDocument {
-                let activeMatches = try SearchEngine.matches(in: activeDocument.content, query: workspaceSearchQuery, options: workspaceSearchOptions)
-                publishSearchHighlights(for: activeDocument, ranges: activeMatches)
-            }
-            showBottomPanel(.search)
-        } catch {
-            workspaceSearchResults = []
-            errorMessage = preferences.tr("搜索失败：\(error.localizedDescription)", "Search failed: \(error.localizedDescription)")
         }
     }
 
@@ -1284,11 +1494,13 @@ final class WorkspaceStore: ObservableObject {
         guard !workspaceSearchQuery.isEmpty else { return }
         do {
             let matches = try SearchEngine.matches(in: document.content, query: workspaceSearchQuery, options: workspaceSearchOptions, in: range)
-            if clearExisting { document.bookmarks.removeAll() }
+            let lineIndex = LineStartIndex(text: document.content)
+            var updatedBookmarks = clearExisting ? Set<Int>() : document.bookmarks
             for match in matches {
-                document.bookmarks.insert(TextStatistics.lineAndColumn(in: document.content, utf16Location: match.location).line)
+                updatedBookmarks.insert(lineIndex.lineNumber(atUTF16Offset: match.location))
             }
-            persistSession()
+            document.bookmarks = updatedBookmarks
+            persistSession(writeRecoverySnapshots: false)
             bottomPanelMode = .bookmarks
             isBottomPanelPresented = true
         } catch {
@@ -1346,7 +1558,7 @@ final class WorkspaceStore: ObservableObject {
     private func persistRecentFiles() {
         sessionDefaults.set(recentFiles.map(\.path), forKey: recentKey)
         let saved = recentFiles.map { url in
-            let bookmark = securityScopedBookmark(for: url) ?? recentFileBookmarks[url.path]
+            let bookmark = recentFileBookmarks[url.path] ?? securityScopedBookmark(for: url)
             recentFileBookmarks[url.path] = bookmark
             return RecentBookmark(path: url.path, bookmark: bookmark)
         }
@@ -1394,17 +1606,18 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private func persistSession(writeRecoverySnapshots: Bool = true) {
+    private func persistSession(writeRecoverySnapshots: Bool = true, sync: Bool = false) {
         // A failed decode must never overwrite the only surviving session.
         guard !isSessionPersistenceBlocked else { return }
         collapseDuplicateOpenDocuments(preserving: activeDocumentID)
         if writeRecoverySnapshots {
             for document in documents where document.fileURL == nil {
-                persistRecoverySnapshot(for: document)
+                persistRecoverySnapshot(for: document, sync: sync)
             }
         }
         let persisted = documents.map { document in
             if let url = document.fileURL,
+               document.securityScopedBookmark == nil,
                let bookmark = securityScopedBookmark(for: url) {
                 document.securityScopedBookmark = bookmark
             }
@@ -1430,10 +1643,26 @@ final class WorkspaceStore: ObservableObject {
             groups: documentGroups.map { WorkspaceSessionGroup(id: $0.id, name: $0.name, color: $0.color.rawValue, parentID: $0.parentID) },
             selectedGroupID: selectedGroupID
         )
-        do {
-            try sessionArchive.save(session)
-        } catch {
-            errorMessage = preferences.tr("分组与会话备份保存失败：\(error.localizedDescription)", "Could not save workspace groups and session: \(error.localizedDescription)")
+        let archive = self.sessionArchive
+        if sync {
+            var saveError: Error?
+            persistenceQueue.sync {
+                do { try archive.save(session) } catch { saveError = error }
+            }
+            if let saveError {
+                errorMessage = preferences.tr("分组与会话备份保存失败：\(saveError.localizedDescription)", "Could not save workspace groups and session: \(saveError.localizedDescription)")
+            }
+        } else {
+            persistenceQueue.async { [weak self] in
+                do {
+                    try archive.save(session)
+                } catch {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.errorMessage = self.preferences.tr("分组与会话备份保存失败：\(error.localizedDescription)", "Could not save workspace groups and session: \(error.localizedDescription)")
+                    }
+                }
+            }
         }
     }
 
@@ -1489,11 +1718,21 @@ final class WorkspaceStore: ObservableObject {
                 )
                 document.securityScopedBookmark = saved.securityScopedBookmark
                 retainDocumentAccess(to: url, for: document)
+                let isInitiallyActive = saved.id == session.activeID
+                let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let deferLoad = !isInitiallyActive && fileSize > 512 * 1024
                 do {
-                    let decoded = try EditorDocument.decode(Data(contentsOf: url))
-                    document.encoding = decoded.encoding
-                    document.lineEnding = decoded.lineEnding
-                    document.updateFromDisk(decoded.text)
+                    if deferLoad {
+                        // Verify readability without loading megabytes of
+                        // inactive files on the main thread during startup.
+                        let handle = try FileHandle(forReadingFrom: url)
+                        try? handle.close()
+                        document.needsDeferredDiskLoad = true
+                    } else {
+                        let decoded = try EditorDocument.decode(Data(contentsOf: url, options: [.mappedIfSafe]))
+                        document.applyDiskMetadata(encoding: decoded.encoding, lineEnding: decoded.lineEnding)
+                        document.updateFromDisk(decoded.text)
+                    }
                 } catch {
                     // Permission errors and missing drives are recoverable states,
                     // never a reason to delete the file or its group membership.
@@ -1524,6 +1763,9 @@ final class WorkspaceStore: ObservableObject {
 
         restoreRecoveryDocuments()
         if activeDocumentID == nil { activeDocumentID = documents.first?.id }
+        if let activeDocument, activeDocument.needsDeferredDiskLoad {
+            loadDeferredDocumentIfNeeded(activeDocument)
+        }
         nextUntitledNumber = documents.count + 1
     }
 
@@ -1612,9 +1854,15 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private func persistRecoverySnapshot(for document: EditorDocument) {
+    private func persistRecoverySnapshot(for document: EditorDocument, sync: Bool = false) {
+        let store = self.scratchRecoveryStore
+        let docID = document.id
         guard document.fileURL == nil else {
-            scratchRecoveryStore.remove(id: document.id)
+            if sync {
+                persistenceQueue.sync { store.remove(id: docID) }
+            } else {
+                persistenceQueue.async { store.remove(id: docID) }
+            }
             return
         }
         let group = document.groupID.flatMap { id in
@@ -1637,13 +1885,31 @@ final class WorkspaceStore: ObservableObject {
             },
             isPinned: document.isPinned
         )
-        do {
-            try scratchRecoveryStore.save(record)
-        } catch {
-            errorMessage = preferences.tr(
-                "临时文档恢复备份写入失败：\(error.localizedDescription)",
-                "Could not write the temporary document recovery copy: \(error.localizedDescription)"
-            )
+        if sync {
+            var writeError: Error?
+            persistenceQueue.sync {
+                do { try store.save(record) } catch { writeError = error }
+            }
+            if let writeError {
+                errorMessage = preferences.tr(
+                    "临时文档恢复备份写入失败：\(writeError.localizedDescription)",
+                    "Could not write the temporary document recovery copy: \(writeError.localizedDescription)"
+                )
+            }
+        } else {
+            persistenceQueue.async { [weak self] in
+                do {
+                    try store.save(record)
+                } catch {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.errorMessage = self.preferences.tr(
+                            "临时文档恢复备份写入失败：\(error.localizedDescription)",
+                            "Could not write the temporary document recovery copy: \(error.localizedDescription)"
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -1783,7 +2049,7 @@ final class WorkspaceStore: ObservableObject {
             } else {
                 open(url: selected)
             }
-            persistSession()
+            persistSession(sync: true)
         } catch {
             // Cancelling the system panel leaves all groups, tabs and grants intact.
             if (error as NSError).code != CocoaError.userCancelled.rawValue {

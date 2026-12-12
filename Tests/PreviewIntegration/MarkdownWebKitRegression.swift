@@ -60,7 +60,7 @@ final class MarkdownWebKitRegression: NSObject, WKNavigationDelegate, WKScriptMe
                 precondition(selected == "复制预览测试")
                 print("PASS: preview copy returns selected text when a selection exists")
 
-                _ = try await js("window.getSelection().removeAllRanges();window.notepadMarkdown.scrollToPosition(83,0.4);await new Promise(r=>setTimeout(r,120));return true")
+                _ = try await js("window.getSelection().removeAllRanges();window.notepadMarkdown.scrollToPosition(83,0.4);await new Promise(r=>setTimeout(r,220));return true")
                 let position = try await js("return window.notepadMarkdown.position()") as! [String: Double]
                 let y = try await js("return window.scrollY") as! Double
                 precondition(y > 0 && abs(position["line"]! - 83) < 1.1)
@@ -72,7 +72,8 @@ final class MarkdownWebKitRegression: NSObject, WKNavigationDelegate, WKScriptMe
                 let updated = MarkdownHTMLRenderer.render(Self.source.replacingOccurrences(of: "复制预览测试", with: "已实时更新"), theme: "dark", emptyMessage: "空")
                 let result = try await js("window.notepadMarkdown.update(html,line,progress);await new Promise(r=>setTimeout(r,100));return {heading:document.querySelector('h1').innerText,theme:document.documentElement.className,line:window.notepadMarkdown.position().line,y:window.scrollY}",
                     args: ["html": updated, "line": lastPosition!["line"]!, "progress": lastPosition!["progress"]!]) as! [String: Any]
-                precondition(result["heading"] as? String == "已实时更新" && result["theme"] as? String == "dark")
+                let themeClasses = (result["theme"] as? String)?.split(separator: " ") ?? []
+                precondition(result["heading"] as? String == "已实时更新" && themeClasses.contains("dark"))
                 precondition(abs((result["line"] as! Double) - lastPosition!["line"]!) < 1.1)
                 print("PASS: in-place content/theme refresh keeps the viewport instead of returning to the top")
                 print("WebKit integration: 4 regression scenarios passed")

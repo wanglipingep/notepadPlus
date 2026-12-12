@@ -14,9 +14,88 @@ private enum EditorPerformance {
     static let virtualSelectAllUTF16Length = LargeFilePolicy.virtualSelectAllUTF16Threshold
 }
 
+/// Hosts the active `LineNumberTextView` and caches recently visited tabs in an
+/// LRU pool so switching back to a large document is instant and preserves its
+/// TextKit glyph cache, line-number cache, fold state and native undo stack.
+final class EditorHostView: UIView {
+    private(set) var activeTextView: LineNumberTextView?
+
+    func attach(_ textView: LineNumberTextView) {
+        if activeTextView === textView, textView.superview === self { return }
+        if let current = activeTextView, current !== textView, current.superview === self {
+            current.removeFromSuperview()
+        }
+        textView.frame = bounds
+        textView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if textView.superview !== self {
+            addSubview(textView)
+        }
+        activeTextView = textView
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let activeTextView, activeTextView.frame != bounds {
+            activeTextView.frame = bounds
+        }
+    }
+}
+
+private final class EditorTextViewPool {
+    static let shared = EditorTextViewPool()
+
+    private struct Entry {
+        let documentID: UUID
+        let textView: LineNumberTextView
+        var contentRevision: UInt
+        var contentOffset: CGPoint
+        var utf16Length: Int
+    }
+
+    private var entries: [Entry] = []
+    private let maxViews = 6
+    private let maxPooledUTF16 = 30_000_000
+
+    func checkout(for documentID: UUID) -> (textView: LineNumberTextView, contentRevision: UInt, contentOffset: CGPoint)? {
+        guard let index = entries.firstIndex(where: { $0.documentID == documentID && $0.textView.superview == nil }) else {
+            return nil
+        }
+        let entry = entries.remove(at: index)
+        return (entry.textView, entry.contentRevision, entry.contentOffset)
+    }
+
+    func park(_ textView: LineNumberTextView, for documentID: UUID, contentRevision: UInt, contentOffset: CGPoint) {
+        let length = textView.textStorage.length
+        entries.removeAll { $0.textView === textView || $0.documentID == documentID }
+        guard length <= maxPooledUTF16 else { return }
+        entries.append(Entry(
+            documentID: documentID,
+            textView: textView,
+            contentRevision: contentRevision,
+            contentOffset: contentOffset,
+            utf16Length: length
+        ))
+        trim()
+    }
+
+    func evict(documentID: UUID) {
+        entries.removeAll { $0.documentID == documentID }
+    }
+
+    private func trim() {
+        var total = entries.reduce(0) { $0 + $1.utf16Length }
+        while entries.count > maxViews || total > maxPooledUTF16 {
+            let removed = entries.removeFirst()
+            total -= removed.utf16Length
+        }
+    }
+}
+
 struct CodeEditorView: UIViewRepresentable {
     @Binding var text: String
     let contentRevision: UInt
+    var contentSourceToken: UInt = 0
+    var onEditorTextCommit: ((String, UInt) -> Void)? = nil
     @Binding var selection: NSRange
 
     let documentID: UUID
@@ -37,15 +116,52 @@ struct CodeEditorView: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    static func dismantleUIView(_ textView: LineNumberTextView, coordinator: Coordinator) {
-        // Tab switches can dismantle the UIKit view before SwiftUI delivers
-        // another update pass. Capture the final viewport while the old
-        // document is still the coordinator's parent.
+    static func dismantleUIView(_ hostView: EditorHostView, coordinator: Coordinator) {
+        // Tab switches or split toggles can dismantle the host before SwiftUI
+        // delivers another update pass. Capture the final viewport and park
+        // the underlying text view while the coordinator still knows its doc.
         coordinator.saveCurrentScrollOffset()
+        coordinator.parkCurrentTextView()
     }
 
-    func makeUIView(context: Context) -> LineNumberTextView {
+    func makeUIView(context: Context) -> EditorHostView {
+        let hostView = EditorHostView()
+        hostView.backgroundColor = .clear
+        let textView = mountTextView(in: hostView, coordinator: context.coordinator)
+        if let pending = SearchRevealStore.shared.consume(for: documentID) {
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView else { return }
+                let safe = NSIntersectionRange(
+                    pending,
+                    NSRange(location: 0, length: textView.textStorage.length)
+                )
+                textView.selectedRange = safe
+                textView.scrollRangeToVisible(safe)
+            }
+        }
+        return hostView
+    }
+
+    private func makeConfiguredTextView() -> LineNumberTextView {
         let textView = LineNumberTextView()
+        textView.backgroundColor = .clear
+        textView.autocapitalizationType = .none
+        textView.autocorrectionType = .no
+        textView.spellCheckingType = .no
+        textView.smartDashesType = .no
+        textView.smartQuotesType = .no
+        textView.smartInsertDeleteType = .no
+        textView.keyboardDismissMode = .interactive
+        textView.allowsEditingTextAttributes = false
+        return textView
+    }
+
+    @discardableResult
+    private func mountTextView(in hostView: EditorHostView, coordinator: Coordinator) -> LineNumberTextView {
+        let pooled = EditorTextViewPool.shared.checkout(for: documentID)
+        let textView = pooled?.textView ?? makeConfiguredTextView()
+        let isCacheHit = pooled != nil && pooled?.contentRevision == contentRevision
+
         #if targetEnvironment(macCatalyst)
         textView.closeCommandIsEnabled = preferences.shortcut(for: .closeDocument) == ShortcutAction.closeDocument.defaultBinding
         textView.onCloseDocumentCommand = {
@@ -58,160 +174,126 @@ struct CodeEditorView: UIViewRepresentable {
             NotificationCenter.default.post(name: .desktopCommand, object: DesktopCommand.replace)
         }
         #endif
-        textView.delegate = context.coordinator
-        textView.backgroundColor = .clear
-        textView.autocapitalizationType = .none
-        textView.autocorrectionType = .no
-        textView.spellCheckingType = .no
-        textView.smartDashesType = .no
-        textView.smartQuotesType = .no
-        textView.smartInsertDeleteType = .no
-        textView.keyboardDismissMode = .interactive
-        textView.allowsEditingTextAttributes = false
-        // Configure TextKit's non-contiguous layout before inserting the
-        // document.  UIKit otherwise starts laying out the entire buffer
-        // with its default contiguous mode; on tens-of-megabytes files that
-        // makes the initial assignment (and the first Command-A) block the
-        // main thread before the editor can become interactive.
+
+        let cachedOffset = isCacheHit ? pooled?.contentOffset : nil
+        textView.delegate = coordinator
+        hostView.attach(textView)
+
+        // Configure TextKit's non-contiguous layout before inserting text.
+        // On an LRU cache hit, `configure` only writes properties that actually
+        // changed so TextKit's glyph cache and scroll offset stay intact.
         configure(textView)
-        // Assigning the buffer moves UITextView's caret to the end and can
-        // scroll there before the saved line anchor is applied. Hold the
-        // viewport until restoration finishes.
-        textView.beginPreservingViewport(.restore)
-        textView.text = text
-        textView.invalidateLineNumberCache()
-        // `configure(_:)` enables JSON folding before UIKit receives the
-        // document text.  That first scan therefore sees an empty buffer;
-        // schedule a second scan after assigning the text so the gutter has
-        // fold regions on the initial open (especially for large JSON files,
-        // where the scan runs asynchronously).
-        if textView.jsonFoldingEnabled {
-            textView.updateJSONFoldRegions()
-        }
-        textView.selectedRange = selection
-        context.coordinator.markConfigurationApplied(for: textView)
-        context.coordinator.markContentApplied(contentRevision)
-        // UIKit emits an initial zero-offset callback while the replacement
-        // view is being laid out. Keep that transient value from overwriting
-        // the document's saved viewport before restoration runs.
-        context.coordinator.beginScrollRestoration()
-        context.coordinator.attach(to: textView, documentID: documentID)
-        context.coordinator.scheduleInitialHighlight(textView)
-        if let pending = SearchRevealStore.shared.consume(for: documentID) {
-            DispatchQueue.main.async { [weak textView] in
-                guard let textView else { return }
-                let safe = NSIntersectionRange(
-                    pending,
-                    NSRange(location: 0, length: textView.textStorage.length)
-                )
-                textView.selectedRange = safe
-                textView.scrollRangeToVisible(safe)
+        coordinator.markConfigurationApplied(for: textView)
+
+        if !isCacheHit {
+            textView.beginPreservingViewport(.restore)
+            textView.clearVirtualSelection(notify: false)
+            textView.clearMultiSelections()
+            textView.clearColumnSelection()
+            textView.text = text
+            textView.invalidateLineNumberCache()
+            if textView.jsonFoldingEnabled {
+                textView.updateJSONFoldRegions()
             }
-        }
-        DispatchQueue.main.async { [weak textView, weak coordinator = context.coordinator] in
-            guard let textView, let coordinator, coordinator.documentID == documentID else { return }
-            coordinator.restoreScrollOffset(scrollOffset, in: textView)
+            textView.selectedRange = clamped(selection, forLength: textView.textStorage.length)
+            coordinator.markContentApplied(contentRevision)
+            coordinator.beginScrollRestoration()
+            coordinator.attach(to: textView, documentID: documentID)
+            coordinator.scheduleInitialHighlight(textView)
+            let targetOffset = scrollOffset
+            let targetDocID = documentID
+            DispatchQueue.main.async { [weak textView, weak coordinator] in
+                guard let textView, let coordinator, coordinator.documentID == targetDocID else { return }
+                coordinator.restoreScrollOffset(targetOffset, in: textView)
+            }
+        } else {
+            if let cachedOffset {
+                textView.beginPreservingViewport(.restore)
+                textView.restoreExactContentOffset(cachedOffset)
+            }
+            coordinator.markContentApplied(contentRevision)
+            coordinator.attach(to: textView, documentID: documentID)
+            let safeSel = clamped(selection, forLength: textView.textStorage.length)
+            if textView.virtualSelectionRange != selection, textView.selectedRange != safeSel {
+                textView.selectedRange = safeSel
+            }
+            coordinator.refreshHighlighting(textView, force: false)
+            textView.refreshVisibleOverlays()
+            if let cachedOffset {
+                DispatchQueue.main.async { [weak textView] in
+                    guard let textView else { return }
+                    textView.restoreExactContentOffset(cachedOffset)
+                    textView.endPreservingViewport(.restore)
+                }
+            }
         }
         return textView
     }
 
-    func updateUIView(_ textView: LineNumberTextView, context: Context) {
+    func updateUIView(_ hostView: EditorHostView, context: Context) {
+        let documentChanged = context.coordinator.documentID != documentID
+        if documentChanged {
+            context.coordinator.saveCurrentScrollOffset()
+            context.coordinator.parkCurrentTextView()
+            context.coordinator.parent = self
+            mountTextView(in: hostView, coordinator: context.coordinator)
+            return
+        }
+
+        context.coordinator.parent = self
+        guard let textView = hostView.activeTextView else {
+            mountTextView(in: hostView, coordinator: context.coordinator)
+            return
+        }
+
         #if targetEnvironment(macCatalyst)
         textView.closeCommandIsEnabled = preferences.shortcut(for: .closeDocument) == ShortcutAction.closeDocument.defaultBinding
         #endif
-        let documentChanged = context.coordinator.documentID != documentID
-        if documentChanged {
-            // SwiftUI may replace the bound document before UIKit emits its
-            // final scroll callback. Save the outgoing viewport explicitly
-            // while the coordinator still points at the previous document.
-            context.coordinator.saveCurrentScrollOffset()
-        }
-        context.coordinator.parent = self
-        // Language changes do not require a font/layout reconfiguration, so
-        // they can bypass `configure(_:)`. Keep the fold engine in sync when
-        // switching a tab between JSON and a normal text language.
-        let foldStyle = Self.foldStyle(for: language, utf16Length: text.utf16.count)
+
+        let foldStyle = Self.foldStyle(for: language, utf16Length: textView.textStorage.length)
         if textView.codeFoldStyle != foldStyle {
             textView.codeFoldStyle = foldStyle
-        }
-        if documentChanged {
-            context.coordinator.documentID = documentID
-            context.coordinator.beginScrollRestoration()
         }
 
         let receivedExternalText = context.coordinator.needsContentSync(
             for: contentRevision,
-            documentChanged: documentChanged
+            sourceToken: contentSourceToken,
+            documentChanged: false
         )
         if receivedExternalText {
-            // A content revision change is the explicit signal that the
-            // binding changed. Internal UIKit edits are already in sync and
-            // are marked by the coordinator, so no whole-document equality
-            // check is needed here.
             let previous = textView.selectedRange
-            let lineNumberTextView = textView as? LineNumberTextView
-            lineNumberTextView?.beginPreservingViewport(.externalReload)
-            lineNumberTextView?.clearVirtualSelection(notify: false)
-            lineNumberTextView?.clearMultiSelections()
+            textView.beginPreservingViewport(.externalReload)
+            textView.clearVirtualSelection(notify: false)
+            textView.clearMultiSelections()
+            textView.clearColumnSelection()
             textView.text = text
             textView.invalidateLineNumberCache()
             textView.updateJSONFoldRegions()
-            textView.selectedRange = clamped(previous, for: textView.text)
+            textView.selectedRange = clamped(previous, forLength: textView.textStorage.length)
             context.coordinator.markContentApplied(contentRevision)
-            lineNumberTextView?.reapplyViewportAnchor()
-            DispatchQueue.main.async { [weak lineNumberTextView] in
-                lineNumberTextView?.reapplyViewportAnchor()
-                lineNumberTextView?.endPreservingViewport(.externalReload)
-            }
-        }
-        // For very large documents LineNumberTextView uses a virtual whole-
-        // document selection. Assigning the complete range to TextKit forces
-        // it to lay out every glyph just to paint the selection, which can
-        // make Command-A appear to hang. Keep the virtual range in the
-        // document binding while preserving the lightweight native caret.
-        let hasVirtualSelection = (textView as? LineNumberTextView)?.virtualSelectionRange == selection
-        // While a coalesced selection is pending, the binding still holds an
-        // older range; pushing it back would yank the live selection.
-        if textView.selectedRange != selection, !hasVirtualSelection, textView.markedTextRange == nil,
-           !context.coordinator.hasPendingSelectionPublish {
-            let targetSelection = clamped(selection, for: textView.text)
-            textView.selectedRange = targetSelection
-            // A programmatic navigation (for example Go To Line, bookmark
-            // navigation, or a workspace search result) updates the binding
-            // while UIKit is still showing the old viewport.  Previously we
-            // deliberately skipped this scroll to avoid stale-selection
-            // jumps, which also meant Go To Line could report the new line in
-            // the status bar while the editor remained thousands of lines
-            // away.  User taps do not enter this branch because the native
-            // selection has already been published by UITextView, and a tab
-            // switch is restored explicitly below.  Deferring one run-loop
-            // turn lets TextKit finish applying the range before scrolling.
-            if !documentChanged {
-                DispatchQueue.main.async { [weak textView] in
-                    guard let textView,
-                          textView.selectedRange == targetSelection else { return }
-                    textView.scrollRangeToVisible(targetSelection)
-                }
+            textView.reapplyViewportAnchor()
+            DispatchQueue.main.async { [weak textView] in
+                textView?.reapplyViewportAnchor()
+                textView?.endPreservingViewport(.externalReload)
             }
         }
 
-        // Selection changes (including Command-A) publish through SwiftUI and
-        // call updateUIView. Reapplying font/container metrics on every one of
-        // those updates forces TextKit to relayout the whole document, which
-        // is very noticeable for large files. Only configure when an editor
-        // preference or appearance actually changed.
+        let hasVirtualSelection = textView.virtualSelectionRange == selection
+        if textView.selectedRange != selection, !hasVirtualSelection, textView.markedTextRange == nil,
+           !context.coordinator.hasPendingSelectionPublish {
+            let targetSelection = clamped(selection, forLength: textView.textStorage.length)
+            textView.selectedRange = targetSelection
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, textView.selectedRange == targetSelection else { return }
+                textView.scrollRangeToVisible(targetSelection)
+            }
+        }
+
         if context.coordinator.configurationNeedsUpdate(for: textView) {
             configure(textView)
             context.coordinator.markConfigurationApplied(for: textView)
         }
         context.coordinator.refreshHighlighting(textView, force: receivedExternalText)
-        if documentChanged {
-            let targetOffset = scrollOffset
-            DispatchQueue.main.async { [weak textView, weak coordinator = context.coordinator] in
-                guard let textView, let coordinator, coordinator.documentID == documentID else { return }
-                coordinator.restoreScrollOffset(targetOffset, in: textView)
-            }
-        }
     }
 
     private func configure(_ textView: LineNumberTextView) {
@@ -226,41 +308,76 @@ struct CodeEditorView: UIViewRepresentable {
             customForegroundHex: preferences.customForegroundHex
         )
         textView.editorPalette = palette
-        textView.backgroundColor = palette.background
+        if textView.backgroundColor != palette.background {
+            textView.backgroundColor = palette.background
+        }
+        // Reassigning `textColor` or `font` on a populated UITextView rewrites
+        // attributes across the entire NSTextStorage and invalidates layout.
+        // Guard against redundant writes so LRU cache hits stay instant.
+        if textView.textColor != palette.foreground {
+            textView.textColor = palette.foreground
+        }
         textView.tintColor = UIColor(red: 0.36, green: 0.72, blue: 0.28, alpha: 1)
-        textView.font = UIFont(
+        let resolvedFont = UIFont(
             name: preferences.fontName,
             size: CGFloat(preferences.fontSize)
         ) ?? UIFont.monospacedSystemFont(
             ofSize: CGFloat(preferences.fontSize),
             weight: .regular
         )
-        textView.showLineNumbers = preferences.showLineNumbers
-        textView.showWhitespace = preferences.showWhitespace
-        let utf16Length = (textView.text as NSString?)?.length ?? text.utf16.count
+        if textView.font != resolvedFont {
+            textView.font = resolvedFont
+        }
+        textView.typingAttributes = [
+            .font: resolvedFont,
+            .foregroundColor: palette.foreground
+        ]
+        if textView.showLineNumbers != preferences.showLineNumbers {
+            textView.showLineNumbers = preferences.showLineNumbers
+        }
+        if textView.showWhitespace != preferences.showWhitespace {
+            textView.showWhitespace = preferences.showWhitespace
+        }
+        let utf16Length = textView.textStorage.length > 0 ? textView.textStorage.length : text.utf16.count
         let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: utf16Length)
-        textView.codeFoldStyle = Self.foldStyle(for: language, utf16Length: utf16Length, tier: tier)
-        textView.textContainerInset = UIEdgeInsets(
+        let targetFoldStyle = Self.foldStyle(for: language, utf16Length: utf16Length, tier: tier)
+        if textView.codeFoldStyle != targetFoldStyle {
+            textView.codeFoldStyle = targetFoldStyle
+        }
+        let targetInset = UIEdgeInsets(
             top: 12,
             left: preferences.showLineNumbers ? textView.gutterWidth + 8 : 10,
             bottom: 24,
             right: 12
         )
+        if textView.textContainerInset != targetInset {
+            textView.textContainerInset = targetInset
+        }
 
         // Mirror Notepad++ large-file shedding: huge buffers force unwrap so
         // TextKit does not pay for wrap layout on every edit.
         let wordWrap = preferences.wordWrap && !LargeFilePolicy.disablesWordWrap(tier)
         if wordWrap {
-            textView.textContainer.widthTracksTextView = true
-            textView.textContainer.size = CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+            let targetSize = CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+            if !textView.textContainer.widthTracksTextView {
+                textView.textContainer.widthTracksTextView = true
+            }
+            if textView.textContainer.size != targetSize {
+                textView.textContainer.size = targetSize
+            }
             textView.alwaysBounceHorizontal = false
             textView.showsHorizontalScrollIndicator = false
         } else {
-            textView.textContainer.widthTracksTextView = false
-            textView.textContainer.size = CGSize(
+            let targetSize = CGSize(
                 width: CGFloat.greatestFiniteMagnitude,
                 height: CGFloat.greatestFiniteMagnitude
             )
+            if textView.textContainer.widthTracksTextView {
+                textView.textContainer.widthTracksTextView = false
+            }
+            if textView.textContainer.size != targetSize {
+                textView.textContainer.size = targetSize
+            }
             textView.alwaysBounceHorizontal = true
             textView.showsHorizontalScrollIndicator = true
         }
@@ -278,8 +395,7 @@ struct CodeEditorView: UIViewRepresentable {
         return .none
     }
 
-    private func clamped(_ range: NSRange, for string: String) -> NSRange {
-        let length = (string as NSString).length
+    private func clamped(_ range: NSRange, forLength length: Int) -> NSRange {
         let location = min(max(range.location, 0), length)
         let selectionLength = min(max(range.length, 0), length - location)
         return NSRange(location: location, length: selectionLength)
@@ -295,19 +411,26 @@ struct CodeEditorView: UIViewRepresentable {
         // made Command-A on a large non-JSON file perform another O(n) pass
         // immediately after selecting it.
         private var lastHighlightedContentRevision: UInt?
+        private var lastHighlightedRange: NSRange?
         private var lastLanguage: SyntaxLanguage?
         private var lastFontSize: Double?
         private var lastFontName: String?
         private var lastAppearance: EditorAppearance?
         private var lastCustomBackground: String?
         private var lastCustomForeground: String?
+        private var appliedParagraphLineSpacing: Double?
+        private var appliedParagraphAlignment: EditorTextAlignment?
         private weak var wheelZoomGesture: UIPanGestureRecognizer?
+        private weak var pinchGesture: UIPinchGestureRecognizer?
         private weak var columnDragGesture: UIPanGestureRecognizer?
         private var columnAnchor = 0
+        private var lastColumnDragLocation: Int?
         private var isUpdatingColumnSelection = false
         private var isUpdatingMultiSelection = false
         private var columnSelectionConversion: DispatchWorkItem?
         private var highlightWorkItem: DispatchWorkItem?
+        private var viewportHighlightWorkItem: DispatchWorkItem?
+        private var viewportHighlightHoldGeneration: UInt = 0
         private var scrollPollTimer: ForegroundTimer?
         fileprivate var documentID: UUID?
         private var isRestoringScrollOffset = false
@@ -326,8 +449,12 @@ struct CodeEditorView: UIViewRepresentable {
         private var configuredUserInterfaceStyle: UIUserInterfaceStyle?
         private var appliedContentRevision: UInt?
         private var internalContentChangePending = false
+        private var lastCommittedLocalToken: UInt = 0
+        private static var globalLocalEditToken: UInt = 0
         private var bracketHighlightRanges: [NSRange] = []
         private var searchHighlightRanges: [NSRange] = []
+        private var appliedSearchHighlightRanges: [NSRange] = []
+        private var lastSearchHighlightedRange: NSRange?
         private var currentSearchHighlightRange: NSRange?
         private var searchSelectionObserver: NSObjectProtocol?
         private var searchHighlightsObserver: NSObjectProtocol?
@@ -338,6 +465,12 @@ struct CodeEditorView: UIViewRepresentable {
         private var textEditGeneration: UInt = 0
         private var jsonFormatTask: Task<Void, Never>?
         private static var lastHandledRequestID: UUID?
+
+        private static func nextLocalEditToken() -> UInt {
+            globalLocalEditToken &+= 1
+            if globalLocalEditToken == 0 { globalLocalEditToken = 1 }
+            return globalLocalEditToken
+        }
 
         init(parent: CodeEditorView) {
             self.parent = parent
@@ -375,18 +508,21 @@ struct CodeEditorView: UIViewRepresentable {
             appliedContentRevision = revision
         }
 
-        func needsContentSync(for revision: UInt, documentChanged: Bool) -> Bool {
+        func needsContentSync(for revision: UInt, sourceToken: UInt, documentChanged: Bool) -> Bool {
             let revisionChanged = appliedContentRevision != revision
             guard revisionChanged else { return false }
             if documentChanged {
                 internalContentChangePending = false
                 return true
             }
+            // Fast O(1) token check: avoids bridging and comparing the entire
+            // multi-megabyte buffer on every keystroke.
+            if sourceToken != 0, sourceToken == lastCommittedLocalToken {
+                internalContentChangePending = false
+                appliedContentRevision = revision
+                return false
+            }
             if internalContentChangePending {
-                // Only skip when UIKit already shows the bound text. An
-                // external reload bumps the revision while the text view may
-                // still hold the previous buffer — skipping would leave stale
-                // text on screen and later write it back into the model.
                 if let textView, textView.text == parent.text {
                     internalContentChangePending = false
                     appliedContentRevision = revision
@@ -398,22 +534,114 @@ struct CodeEditorView: UIViewRepresentable {
             return true
         }
 
+        func parkCurrentTextView() {
+            highlightWorkItem?.cancel()
+            highlightWorkItem = nil
+            viewportHighlightWorkItem?.cancel()
+            viewportHighlightWorkItem = nil
+            viewportHighlightHoldGeneration &+= 1
+            columnSelectionConversion?.cancel()
+            columnSelectionConversion = nil
+            pendingSelectionPublish?.cancel()
+            pendingSelectionPublish = nil
+            scrollPollTimer?.invalidate()
+            scrollPollTimer = nil
+            removeObservers()
+            guard let editor = textView as? LineNumberTextView else { return }
+            let offsetBeforePark = editor.contentOffset
+            detachGestures(from: editor)
+            editor.delegate = nil
+            editor.onVirtualSelectionChanged = nil
+            editor.contentOffsetDidChange = nil
+            editor.columnTextDidChange = nil
+            editor.onJSONFoldingChanged = nil
+            if !appliedSearchHighlightRanges.isEmpty || !bracketHighlightRanges.isEmpty {
+                let storage = editor.textStorage
+                let fullRange = NSRange(location: 0, length: storage.length)
+                if fullRange.length > 0 {
+                    storage.beginEditing()
+                    for previous in appliedSearchHighlightRanges {
+                        let safe = NSIntersectionRange(previous, fullRange)
+                        if safe.length > 0 {
+                            storage.removeAttribute(.backgroundColor, range: safe)
+                        }
+                    }
+                    for previous in bracketHighlightRanges {
+                        let safe = NSIntersectionRange(previous, fullRange)
+                        if safe.length > 0 {
+                            storage.removeAttribute(.backgroundColor, range: safe)
+                            storage.removeAttribute(.underlineStyle, range: safe)
+                        }
+                    }
+                    storage.endEditing()
+                }
+            }
+            if let documentID {
+                EditorTextViewPool.shared.park(
+                    editor,
+                    for: documentID,
+                    contentRevision: appliedContentRevision ?? parent.contentRevision,
+                    contentOffset: offsetBeforePark
+                )
+            }
+            textView = nil
+            lastHighlightedRange = nil
+            lastSearchHighlightedRange = nil
+            lastHighlightedContentRevision = nil
+            appliedSearchHighlightRanges.removeAll()
+            bracketHighlightRanges.removeAll()
+        }
+
+        private func removeObservers() {
+            if let markdownScrollObserver { NotificationCenter.default.removeObserver(markdownScrollObserver); self.markdownScrollObserver = nil }
+            if let commandObserver { NotificationCenter.default.removeObserver(commandObserver); self.commandObserver = nil }
+            if let documentActivationObserver { NotificationCenter.default.removeObserver(documentActivationObserver); self.documentActivationObserver = nil }
+            if let searchSelectionObserver { NotificationCenter.default.removeObserver(searchSelectionObserver); self.searchSelectionObserver = nil }
+            if let searchHighlightsObserver { NotificationCenter.default.removeObserver(searchHighlightsObserver); self.searchHighlightsObserver = nil }
+            if let searchReplacementObserver { NotificationCenter.default.removeObserver(searchReplacementObserver); self.searchReplacementObserver = nil }
+            if let externalReloadObserver { NotificationCenter.default.removeObserver(externalReloadObserver); self.externalReloadObserver = nil }
+        }
+
+        private func detachGestures(from textView: UITextView) {
+            textView.panGestureRecognizer.removeTarget(self, action: #selector(handleEditorPan(_:)))
+            if let wheelZoomGesture {
+                textView.removeGestureRecognizer(wheelZoomGesture)
+                self.wheelZoomGesture = nil
+            }
+            if let pinchGesture {
+                textView.removeGestureRecognizer(pinchGesture)
+                self.pinchGesture = nil
+            }
+            if let columnDragGesture {
+                textView.removeGestureRecognizer(columnDragGesture)
+                self.columnDragGesture = nil
+            }
+        }
+
         deinit {
-            if let markdownScrollObserver { NotificationCenter.default.removeObserver(markdownScrollObserver) }
-            if let commandObserver { NotificationCenter.default.removeObserver(commandObserver) }
-            if let documentActivationObserver { NotificationCenter.default.removeObserver(documentActivationObserver) }
-            if let searchSelectionObserver { NotificationCenter.default.removeObserver(searchSelectionObserver) }
-            if let searchHighlightsObserver { NotificationCenter.default.removeObserver(searchHighlightsObserver) }
-            if let searchReplacementObserver { NotificationCenter.default.removeObserver(searchReplacementObserver) }
-            if let externalReloadObserver { NotificationCenter.default.removeObserver(externalReloadObserver) }
+            removeObservers()
             columnSelectionConversion?.cancel()
             highlightWorkItem?.cancel()
+            viewportHighlightWorkItem?.cancel()
+            pendingSelectionPublish?.cancel()
+            if let timer = scrollPollTimer {
+                Task { @MainActor in timer.invalidate() }
+            }
         }
 
         func attach(to textView: LineNumberTextView, documentID: UUID) {
+            if let existing = self.textView, existing !== textView {
+                detachGestures(from: existing)
+            } else {
+                detachGestures(from: textView)
+            }
+            removeObservers()
             self.textView = textView
             self.documentID = documentID
-            if let markdownScrollObserver { NotificationCenter.default.removeObserver(markdownScrollObserver) }
+            self.lastReportedScrollOffset = nil
+            self.lastColumnDragLocation = nil
+            self.appliedParagraphLineSpacing = nil
+            self.appliedParagraphAlignment = nil
             markdownScrollObserver = NotificationCenter.default.addObserver(
                 forName: .markdownPreviewDidScroll, object: nil, queue: .main
             ) { [weak self] notification in
@@ -423,11 +651,6 @@ struct CodeEditorView: UIViewRepresentable {
             }
             textView.onVirtualSelectionChanged = { [weak self] selection in
                 guard let self else { return }
-                // A virtual selection is intentionally not reflected by
-                // UITextView.selectedRange. Publish it through the same
-                // document binding used by normal selections so SwiftUI and
-                // the status bar remain in sync without forcing TextKit to
-                // lay out the entire buffer.
                 if let selection {
                     self.parent.selection = selection
                 } else if let textView = self.textView {
@@ -437,13 +660,8 @@ struct CodeEditorView: UIViewRepresentable {
             textView.contentOffsetDidChange = { [weak self] offset in
                 self?.textViewDidScroll(to: offset)
             }
-            // Some Mac Catalyst trackpad/wheel paths update the native scroll
-            // view without delivering the delegate callback. Polling at a
-            // modest rate keeps the per-document viewport current without
-            // tying it to SwiftUI's render cycle.
-            // A background window keeps its last offset; activation polls once.
             scrollPollTimer?.invalidate()
-            scrollPollTimer = ForegroundTimer(interval: 0.08) { [weak self] in
+            scrollPollTimer = ForegroundTimer(interval: 0.25) { [weak self] in
                 self?.pollScrollOffset()
             }
             textView.columnTextDidChange = { [weak self, weak textView] in
@@ -463,9 +681,6 @@ struct CodeEditorView: UIViewRepresentable {
                 guard let action = notification.object as? EditorNativeAction else { return }
                 self?.perform(action, request: EditorNativeActionRequest(userInfo: notification.userInfo))
             }
-            // WorkspaceStore announces tab activation before changing its
-            // active document. This is the last guaranteed moment when this
-            // coordinator still owns the outgoing document and viewport.
             documentActivationObserver = NotificationCenter.default.addObserver(
                 forName: .workspaceWillActivateDocument,
                 object: nil,
@@ -494,7 +709,6 @@ struct CodeEditorView: UIViewRepresentable {
                 self.currentSearchHighlightRange = safe
                 self.isApplyingSearchSelection = true
                 self.forceSearchReveal = true
-                self.applySearchHighlights(to: textView)
                 DispatchQueue.main.async {
                     textView.selectedRange = safe
                     if let editor = textView as? LineNumberTextView {
@@ -517,9 +731,7 @@ struct CodeEditorView: UIViewRepresentable {
                       request.documentID == self.documentID
                 else { return }
                 self.searchHighlightRanges = request.ranges
-                if let current = request.currentRange {
-                    self.currentSearchHighlightRange = current
-                }
+                self.currentSearchHighlightRange = request.currentRange
                 self.applySearchHighlights(to: textView)
             }
             externalReloadObserver = NotificationCenter.default.addObserver(
@@ -531,9 +743,8 @@ struct CodeEditorView: UIViewRepresentable {
                       let documentID = notification.object as? UUID,
                       documentID == self.documentID
                 else { return }
-                // Force the bridge to accept the next revision even if a
-                // stale internal-edit marker was still pending.
                 self.internalContentChangePending = false
+                self.lastCommittedLocalToken = 0
                 self.appliedContentRevision = nil
                 let text = self.parent.text
                 let editor = textView as? LineNumberTextView
@@ -559,6 +770,7 @@ struct CodeEditorView: UIViewRepresentable {
                 guard let self, let textView,
                       let request = notification.object as? SearchReplacementRequest,
                       request.documentID == self.documentID,
+                      textView.textStorage.length == (request.originalText as NSString).length,
                       textView.text == request.originalText else { return }
                 textView.applySearchReplacement(request.text, selection: request.selection)
             }
@@ -573,6 +785,7 @@ struct CodeEditorView: UIViewRepresentable {
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
             pinch.cancelsTouchesInView = false
             textView.addGestureRecognizer(pinch)
+            pinchGesture = pinch
 
             let columnDrag = UIPanGestureRecognizer(target: self, action: #selector(handleColumnDrag(_:)))
             columnDrag.minimumNumberOfTouches = 1
@@ -583,7 +796,6 @@ struct CodeEditorView: UIViewRepresentable {
             textView.addGestureRecognizer(columnDrag)
             textView.panGestureRecognizer.require(toFail: columnDrag)
             columnDragGesture = columnDrag
-
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -640,21 +852,21 @@ struct CodeEditorView: UIViewRepresentable {
             if recognizer.state == .began {
                 textView.becomeFirstResponder()
                 columnAnchor = location
+                lastColumnDragLocation = nil
             }
 
             guard recognizer.state == .began || recognizer.state == .changed || recognizer.state == .ended else {
                 return
             }
-            let rectangle = RectangularSelectionEngine.selection(
-                in: textView.text,
-                anchor: columnAnchor,
-                head: location
-            )
+            if recognizer.state == .changed, lastColumnDragLocation == location { return }
+            lastColumnDragLocation = location
+
+            let rectangle = textView.buildRectangularSelection(anchor: columnAnchor, head: location)
             isUpdatingColumnSelection = true
             textView.setColumnSelection(rectangle)
             if let first = rectangle.ranges.first {
                 textView.selectedRange = first
-                parent.selection = first
+                publishSelectionThrottled(first)
             }
             isUpdatingColumnSelection = false
         }
@@ -741,9 +953,15 @@ struct CodeEditorView: UIViewRepresentable {
             textEditGeneration &+= 1
             (textView as? LineNumberTextView)?.invalidateLineNumberCache()
             (textView as? LineNumberTextView)?.updateJSONFoldRegions()
-            parent.text = textView.text
-            parent.selection = textView.selectedRange
+            let token = Self.nextLocalEditToken()
+            lastCommittedLocalToken = token
             internalContentChangePending = true
+            if let commit = parent.onEditorTextCommit {
+                commit(textView.text, token)
+            } else {
+                parent.text = textView.text
+            }
+            parent.selection = textView.selectedRange
             parent.onTextChange()
             guard textView.markedTextRange == nil else { return }
             scheduleHighlight(for: textView)
@@ -799,8 +1017,7 @@ struct CodeEditorView: UIViewRepresentable {
                 // need a rectangular selection there.
                 let allowsImplicitColumnConversion = textView.textStorage.length < EditorPerformance.deferredProcessingUTF16Length
                 if parent.preferences.columnMode, linearSelection.length > 0, allowsImplicitColumnConversion {
-                    let rectangle = RectangularSelectionEngine.selection(
-                        in: textView.text,
+                    let rectangle = columnTextView.buildRectangularSelection(
                         anchor: linearSelection.location,
                         head: NSMaxRange(linearSelection)
                     )
@@ -909,6 +1126,9 @@ struct CodeEditorView: UIViewRepresentable {
                 )
             }
             parent.onScrollOffsetChange(offset)
+            if let editor = textView as? LineNumberTextView {
+                scheduleViewportHighlights(for: editor)
+            }
             if !isApplyingMarkdownScroll, let textView = textView as? LineNumberTextView, parent.onMarkdownScroll != nil {
                 parent.onMarkdownScroll?(textView.markdownViewportPosition())
             }
@@ -1086,10 +1306,10 @@ struct CodeEditorView: UIViewRepresentable {
             }
             guard text == "\t" else { return true }
             let spaces = String(repeating: " ", count: max(parent.preferences.tabWidth, 1))
-            if let swiftRange = Range(range, in: textView.text) {
-                var updatedText = textView.text ?? ""
-                updatedText.replaceSubrange(swiftRange, with: spaces)
-                textView.text = updatedText
+            if let start = textView.position(from: textView.beginningOfDocument, offset: range.location),
+               let end = textView.position(from: start, offset: range.length),
+               let textRange = textView.textRange(from: start, to: end) {
+                textView.replace(textRange, withText: spaces)
                 textView.selectedRange = NSRange(location: range.location + spaces.utf16.count, length: 0)
                 textViewDidChange(textView)
             }
@@ -1249,7 +1469,8 @@ struct CodeEditorView: UIViewRepresentable {
                     UIAction(
                         title: "删除当前 JSON 值",
                         image: UIImage(systemName: "trash"),
-                        attributes: JSONValueEditing.deletionRange(in: textView.text, selection: jsonRange) == nil
+                        attributes: (textLength <= EditorPerformance.deferredProcessingUTF16Length
+                                     && JSONValueEditing.deletionRange(in: textView.text, selection: jsonRange) == nil)
                             ? [.disabled] : [.destructive]
                     ) { [weak self, weak textView] _ in
                         guard let self, let textView,
@@ -1538,13 +1759,12 @@ struct CodeEditorView: UIViewRepresentable {
             if force || styleChanged {
                 highlightWorkItem?.cancel()
                 highlightWorkItem = nil
-                if force { lastHighlightedContentRevision = nil }
+                if force {
+                    lastHighlightedContentRevision = nil
+                    lastHighlightedRange = nil
+                }
                 scheduleInitialHighlight(textView)
             }
-            // Text edits already schedule highlighting from textViewDidChange.
-            // Comparing the entire document string on every SwiftUI update
-            // (including selection/Command-A updates) is O(n) and caused a
-            // second large-document pause even when no text changed.
         }
 
         private func scheduleHighlight(for textView: UITextView) {
@@ -1555,47 +1775,37 @@ struct CodeEditorView: UIViewRepresentable {
                 self.highlightNow(textView)
             }
             highlightWorkItem = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: workItem)
         }
 
         func scheduleInitialHighlight(_ textView: UITextView) {
             highlightWorkItem?.cancel()
-            let delay: TimeInterval = textView.textStorage.length >= EditorPerformance.deferredProcessingUTF16Length
-                ? 0.35
-                : 0
             let workItem = DispatchWorkItem { [weak self, weak textView] in
                 guard let self, let textView, textView.markedTextRange == nil else { return }
                 self.highlightWorkItem = nil
                 self.highlightNow(textView)
             }
             highlightWorkItem = workItem
-            if delay == 0 {
-                DispatchQueue.main.async(execute: workItem)
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
-            }
+            DispatchQueue.main.async(execute: workItem)
         }
 
         func highlightNow(_ textView: UITextView) {
             guard textView.markedTextRange == nil else { return }
             let editor = textView as? LineNumberTextView
-            let isLargeDocument = textView.textStorage.length >= EditorPerformance.deferredProcessingUTF16Length
             let appearance = parent.preferences.appearance
+            let paragraphChanged = appliedParagraphLineSpacing != parent.preferences.lineSpacing
+                || appliedParagraphAlignment != parent.preferences.textAlignment
             guard
                 lastHighlightedContentRevision != parent.contentRevision
                     || lastLanguage != parent.language
                     || lastFontSize != parent.preferences.fontSize
-                || lastFontName != parent.preferences.fontName
-                || lastAppearance != appearance
-                || lastCustomBackground != parent.preferences.customBackgroundHex
-                || lastCustomForeground != parent.preferences.customForegroundHex
+                    || lastFontName != parent.preferences.fontName
+                    || lastAppearance != appearance
+                    || lastCustomBackground != parent.preferences.customBackgroundHex
+                    || lastCustomForeground != parent.preferences.customForegroundHex
+                    || paragraphChanged
             else { return }
 
-            // Paragraph styling invalidates TextKit's estimated content size.
-            // Without holding the line anchor, that first layout pass scrolls
-            // the caret — often the end of the buffer — into view.
-            editor?.beginPreservingViewport(.highlight)
-            let selectedRange = textView.selectedRange
             let font = UIFont(
                 name: parent.preferences.fontName,
                 size: CGFloat(parent.preferences.fontSize)
@@ -1609,53 +1819,69 @@ struct CodeEditorView: UIViewRepresentable {
                 customBackgroundHex: parent.preferences.customBackgroundHex,
                 customForegroundHex: parent.preferences.customForegroundHex
             )
-            let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: textView.textStorage.length)
-            let keepsJSONSyntax = isLargeDocument
-                && (parent.language == .json || parent.language == .jsonc)
-                && LargeFilePolicy.allowsJSONHighlight(utf16Length: textView.textStorage.length)
-            let shedsHighlight = LargeFilePolicy.disablesSyntaxHighlight(tier, language: parent.language)
-                && !keepsJSONSyntax
-            if (isLargeDocument && !keepsJSONSyntax) || shedsHighlight {
-                // The text view already uses this font for newly assigned
-                // text. Avoid a full-document attribute walk during opening;
-                // it can otherwise block the main actor for seconds.
-                textView.typingAttributes = [
-                    .font: font,
-                    .foregroundColor: palette.foreground
-                ]
-                bracketHighlightRanges.removeAll()
+
+            let wantsCustomParagraph = parent.preferences.lineSpacing != 0 || parent.preferences.textAlignment != .leading
+            var typing: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: palette.foreground
+            ]
+            if wantsCustomParagraph {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = CGFloat(parent.preferences.lineSpacing)
+                switch parent.preferences.textAlignment {
+                case .leading: paragraph.alignment = .left
+                case .center: paragraph.alignment = .center
+                case .trailing: paragraph.alignment = .right
+                }
+                typing[.paragraphStyle] = paragraph
+            }
+            textView.typingAttributes = typing
+
+            // Only touch NSTextStorage paragraphStyle when custom metrics are
+            // active (or cleared back to default) and the buffer is not huge.
+            // Applying paragraphStyle across megabytes on every edit forces
+            // TextKit to walk and invalidate the entire layout.
+            let storageLength = textView.textStorage.length
+            let shouldWriteParagraph = paragraphChanged
+                && (wantsCustomParagraph || appliedParagraphLineSpacing != nil)
+                && storageLength > 0
+                && storageLength < EditorPerformance.deferredProcessingUTF16Length
+            if shouldWriteParagraph {
+                editor?.beginPreservingViewport(.highlight)
+                let selectedRange = textView.selectedRange
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = CGFloat(parent.preferences.lineSpacing)
+                switch parent.preferences.textAlignment {
+                case .leading: paragraph.alignment = .left
+                case .center: paragraph.alignment = .center
+                case .trailing: paragraph.alignment = .right
+                }
+                textView.textStorage.addAttribute(
+                    .paragraphStyle,
+                    value: paragraph,
+                    range: NSRange(location: 0, length: storageLength)
+                )
+                textView.selectedRange = selectedRange
+                editor?.reapplyViewportAnchor()
+                DispatchQueue.main.async { [weak editor] in
+                    editor?.reapplyViewportAnchor()
+                    editor?.endPreservingViewport(.highlight)
+                }
+            }
+            appliedParagraphLineSpacing = parent.preferences.lineSpacing
+            appliedParagraphAlignment = parent.preferences.textAlignment
+
+            if let editor {
+                highlightViewport(editor, palette: palette, force: true)
             } else {
-                SyntaxHighlighter.apply(
-                    to: textView,
-                    language: parent.language,
-                    font: font,
-                    palette: palette
-                )
-                bracketHighlightRanges = SyntaxHighlighter.highlightMatchingBrackets(
-                    in: textView,
-                    selection: selectedRange,
-                    palette: palette
-                )
+                SyntaxHighlighter.apply(to: textView, language: parent.language, font: font, palette: palette)
             }
-            // Apply lightweight paragraph metrics after syntax highlighting so
-            // user-configured spacing/alignment is retained across refreshes.
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = CGFloat(parent.preferences.lineSpacing)
-            switch parent.preferences.textAlignment {
-            case .leading: paragraph.alignment = .left
-            case .center: paragraph.alignment = .center
-            case .trailing: paragraph.alignment = .right
+
+            if !searchHighlightRanges.isEmpty || !appliedSearchHighlightRanges.isEmpty || currentSearchHighlightRange != nil {
+                applySearchHighlights(to: textView)
             }
-            textView.textStorage.addAttribute(
-                .paragraphStyle,
-                value: paragraph,
-                range: NSRange(location: 0, length: textView.textStorage.length)
-            )
-            (textView as? LineNumberTextView)?.reapplyJSONFoldingAttributes()
-            applySearchHighlights(to: textView)
             refreshBracketHighlight(textView)
-            textView.selectedRange = selectedRange
-            editor?.reapplyViewportAnchor()
+
             lastHighlightedContentRevision = parent.contentRevision
             lastLanguage = parent.language
             lastFontSize = parent.preferences.fontSize
@@ -1663,34 +1889,218 @@ struct CodeEditorView: UIViewRepresentable {
             lastAppearance = appearance
             lastCustomBackground = parent.preferences.customBackgroundHex
             lastCustomForeground = parent.preferences.customForegroundHex
-            DispatchQueue.main.async { [weak editor] in
-                editor?.reapplyViewportAnchor()
-                editor?.endPreservingViewport(.highlight)
+        }
+
+        private func scheduleViewportHighlights(for editor: LineNumberTextView) {
+            let visible = editor.visibleHighlightCharacterRange(bufferScreens: 0.25)
+            guard visible.length > 0 else { return }
+            let needsSyntax: Bool
+            if let covered = lastHighlightedRange,
+               covered.location <= visible.location,
+               NSMaxRange(covered) >= NSMaxRange(visible) {
+                needsSyntax = false
+            } else {
+                needsSyntax = true
+            }
+            let needsSearch: Bool
+            if !searchHighlightRanges.isEmpty || currentSearchHighlightRange != nil {
+                if let covered = lastSearchHighlightedRange,
+                   covered.location <= visible.location,
+                   NSMaxRange(covered) >= NSMaxRange(visible) {
+                    needsSearch = false
+                } else {
+                    needsSearch = true
+                }
+            } else {
+                needsSearch = false
+            }
+            guard needsSyntax || needsSearch else { return }
+
+            // Defer outside UIScrollView.setContentOffset / contentOffset.didSet
+            // so NSTextStorage attribute edits never re-enter scroll updates or
+            // stall 120Hz trackpad/scrollbar drags.
+            viewportHighlightWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self, weak editor] in
+                guard let self, let editor, self.textView === editor else { return }
+                self.viewportHighlightWorkItem = nil
+                self.highlightViewportIfNeeded(editor)
+                if !self.searchHighlightRanges.isEmpty || self.currentSearchHighlightRange != nil {
+                    self.applySearchHighlightsIfNeeded(editor)
+                }
+            }
+            viewportHighlightWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
+        }
+
+        private func withPreservedHighlightViewport(
+            _ editor: LineNumberTextView?,
+            _ body: () -> Void
+        ) {
+            guard let editor else {
+                body()
+                return
+            }
+            viewportHighlightHoldGeneration &+= 1
+            let token = viewportHighlightHoldGeneration
+            let savedOffset = editor.contentOffset
+            editor.beginPreservingViewport(.highlight)
+            body()
+            editor.restoreExactContentOffset(savedOffset)
+            DispatchQueue.main.async { [weak self, weak editor] in
+                guard let self, let editor else { return }
+                editor.restoreExactContentOffset(savedOffset)
+                if self.viewportHighlightHoldGeneration == token {
+                    editor.endPreservingViewport(.highlight)
+                }
             }
         }
 
+        private func highlightViewportIfNeeded(_ editor: LineNumberTextView) {
+            let visible = editor.visibleHighlightCharacterRange(bufferScreens: 0.25)
+            guard visible.length > 0 else { return }
+            if let covered = lastHighlightedRange,
+               covered.location <= visible.location,
+               NSMaxRange(covered) >= NSMaxRange(visible) {
+                return
+            }
+            let palette = EditorPalette.resolve(
+                appearance: parent.preferences.appearance,
+                traits: editor.traitCollection,
+                customBackgroundHex: parent.preferences.customBackgroundHex,
+                customForegroundHex: parent.preferences.customForegroundHex
+            )
+            highlightViewport(editor, palette: palette, force: false)
+        }
+
+        private func highlightViewport(
+            _ editor: LineNumberTextView,
+            palette: EditorPalette,
+            force: Bool
+        ) {
+            let totalLength = editor.textStorage.length
+            guard totalLength > 0 else {
+                lastHighlightedRange = nil
+                return
+            }
+            let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: totalLength)
+            if tier == .huge {
+                if force {
+                    let band = editor.visibleHighlightCharacterRange(bufferScreens: 1.0)
+                    if band.length > 0 {
+                        withPreservedHighlightViewport(editor) {
+                            editor.textStorage.beginEditing()
+                            editor.textStorage.addAttribute(.foregroundColor, value: palette.foreground, range: band)
+                            editor.textStorage.endEditing()
+                        }
+                    }
+                }
+                lastHighlightedRange = nil
+                return
+            }
+            let targetRange = totalLength <= 16_384
+                ? NSRange(location: 0, length: totalLength)
+                : editor.visibleHighlightCharacterRange(bufferScreens: 1.0)
+            guard targetRange.length > 0 else { return }
+            withPreservedHighlightViewport(editor) {
+                SyntaxHighlighter.applyTemporary(
+                    to: editor,
+                    language: parent.language,
+                    palette: palette,
+                    characterRange: targetRange,
+                    foldedRanges: editor.collapsedFoldRanges
+                )
+            }
+            lastHighlightedRange = targetRange
+        }
+
+        private func applySearchHighlightsIfNeeded(_ editor: LineNumberTextView) {
+            let visible = editor.visibleHighlightCharacterRange(bufferScreens: 0.25)
+            guard visible.length > 0 else { return }
+            if let covered = lastSearchHighlightedRange,
+               covered.location <= visible.location,
+               NSMaxRange(covered) >= NSMaxRange(visible) {
+                return
+            }
+            applySearchHighlights(to: editor)
+        }
+
         private func applySearchHighlights(to textView: UITextView) {
-            let fullRange = NSRange(location: 0, length: textView.textStorage.length)
-            let marker = UIColor.systemYellow.withAlphaComponent(0.34)
-            let currentMarker = UIColor.systemOrange.withAlphaComponent(0.55)
-            textView.textStorage.beginEditing()
-            textView.textStorage.removeAttribute(.backgroundColor, range: fullRange)
-            for range in searchHighlightRanges {
-                let safe = NSIntersectionRange(range, fullRange)
-                if safe.length > 0 {
-                    textView.textStorage.addAttribute(.backgroundColor, value: marker, range: safe)
-                }
+            let storage = textView.textStorage
+            let totalLength = storage.length
+            let fullRange = NSRange(location: 0, length: totalLength)
+
+            // Fast path: nothing painted previously and no active search highlights.
+            if appliedSearchHighlightRanges.isEmpty && searchHighlightRanges.isEmpty && currentSearchHighlightRange == nil {
+                lastSearchHighlightedRange = nil
+                return
             }
-            let current = currentSearchHighlightRange
-                ?? (searchHighlightRanges.contains(where: { NSEqualRanges($0, textView.selectedRange) })
-                    ? textView.selectedRange : nil)
-            if let current {
-                let safe = NSIntersectionRange(current, fullRange)
-                if safe.length > 0 {
-                    textView.textStorage.addAttribute(.backgroundColor, value: currentMarker, range: safe)
+
+            let editor = textView as? LineNumberTextView
+            withPreservedHighlightViewport(editor) {
+                storage.beginEditing()
+
+                // Clear only previously highlighted ranges instead of walking the
+                // entire NSTextStorage.
+                for previous in appliedSearchHighlightRanges {
+                    let safe = NSIntersectionRange(previous, fullRange)
+                    if safe.length > 0 {
+                        storage.removeAttribute(.backgroundColor, range: safe)
+                    }
                 }
+                appliedSearchHighlightRanges.removeAll(keepingCapacity: true)
+
+                if totalLength > 0 {
+                    let marker = UIColor.systemYellow.withAlphaComponent(0.34)
+                    let currentMarker = UIColor.systemOrange.withAlphaComponent(0.55)
+
+                    // Only paint matches that intersect the visible viewport band.
+                    let visibleRange: NSRange
+                    if let editor {
+                        visibleRange = editor.visibleHighlightCharacterRange(bufferScreens: 1.0)
+                    } else {
+                        visibleRange = fullRange
+                    }
+                    let visibleEnd = NSMaxRange(visibleRange)
+                    lastSearchHighlightedRange = (!searchHighlightRanges.isEmpty || currentSearchHighlightRange != nil)
+                        ? visibleRange
+                        : nil
+
+                    if !searchHighlightRanges.isEmpty {
+                        // Binary search for the first match whose end >= visibleRange.location.
+                        var low = 0
+                        var high = searchHighlightRanges.count
+                        while low < high {
+                            let mid = low + (high - low) / 2
+                            if NSMaxRange(searchHighlightRanges[mid]) < visibleRange.location {
+                                low = mid + 1
+                            } else {
+                                high = mid
+                            }
+                        }
+                        var idx = low
+                        while idx < searchHighlightRanges.count {
+                            let range = searchHighlightRanges[idx]
+                            if range.location > visibleEnd { break }
+                            let safe = NSIntersectionRange(range, fullRange)
+                            if safe.length > 0 {
+                                storage.addAttribute(.backgroundColor, value: marker, range: safe)
+                                appliedSearchHighlightRanges.append(safe)
+                            }
+                            idx += 1
+                        }
+                    }
+
+                    if let current = currentSearchHighlightRange {
+                        let safe = NSIntersectionRange(current, fullRange)
+                        if safe.length > 0 {
+                            storage.addAttribute(.backgroundColor, value: currentMarker, range: safe)
+                            appliedSearchHighlightRanges.append(safe)
+                        }
+                    }
+                }
+
+                storage.endEditing()
             }
-            textView.textStorage.endEditing()
         }
     }
 }
@@ -1837,6 +2247,7 @@ final class ScrollPositionStore {
 
     func remove(for documentID: UUID) {
         store.remove(for: documentID)
+        EditorTextViewPool.shared.evict(documentID: documentID)
     }
 }
 
@@ -1933,6 +2344,10 @@ final class LineNumberTextView: UITextView {
     /// a gutter-sized strip. Drawing them in the text view itself forced the
     /// whole viewport to be re-rasterized on the CPU for every frame.
     private var gutterView: LineNumberGutterView?
+    /// Paint-only overlays (virtual Select All, column selection, multi-carets,
+    /// whitespace glyphs) live in their own lightweight viewport-sized overlay
+    /// view so scrolling NEVER triggers `UITextView.setNeedsDisplay()`.
+    private var overlayView: EditorOverlayView?
     /// The gutter is not repainted while scrolling, so any change in where
     /// lines sit (edits, highlighting, wrapping, lazily laid-out text) must
     /// repaint it.
@@ -1942,27 +2357,99 @@ final class LineNumberTextView: UITextView {
     fileprivate func textLayoutDidChange() {
         guard !isDrawingGutter else { return }
         gutterView?.setNeedsDisplay()
+        if hasScrollingOverlays { overlayView?.setNeedsDisplay() }
     }
-    /// Paint-only overlays drawn by `draw(_:)` in content coordinates; they
-    /// must be repainted while scrolling, everything else must not.
-    private var hasScrollingOverlays: Bool {
+    /// Paint-only overlays drawn by `overlayView` in content coordinates.
+    fileprivate var hasScrollingOverlays: Bool {
         virtualSelectionRange != nil || hasColumnSelection || !multiSelections.isEmpty || showWhitespace
     }
-    private var overlayDrawnLastPass = false
     private var lastLayoutSize: CGSize = .zero
 
-    override func setNeedsDisplay() {
-        super.setNeedsDisplay()
+    var collapsedFoldRanges: [NSRange] {
+        foldedJSONSnapshots.map(\.range)
+    }
+
+    func buildRectangularSelection(anchor: Int, head: Int) -> RectangularSelection {
+        rebuildLineNumberCacheIfNeeded()
+        return RectangularSelectionEngine.selection(
+            in: textStorage.string as NSString,
+            lineStarts: cachedLineStarts,
+            anchor: anchor,
+            head: head
+        )
+    }
+
+    /// Returns the character range covering the current visible viewport plus
+    /// `bufferScreens` above and below, expanded to whole lines and capped at
+    /// `SyntaxHighlighter.maxViewportHighlightUTF16Length`.
+    func visibleHighlightCharacterRange(bufferScreens: CGFloat = 1.0) -> NSRange {
+        let totalLength = textStorage.length
+        guard totalLength > 0 else { return NSRange(location: 0, length: 0) }
+        let viewHeight = max(bounds.height, 400)
+        let extra = viewHeight * max(0, bufferScreens)
+        let visibleTop = max(0, contentOffset.y - textContainerInset.top - extra)
+        let visibleHeight = viewHeight + extra * 2
+
+        if !textContainer.widthTracksTextView {
+            rebuildLineNumberCacheIfNeeded()
+            let lineHeight = uniformLineHeight()
+            let startLine = max(0, Int(floor(visibleTop / lineHeight)))
+            let endLine = min(
+                max(0, cachedLineStarts.count - 1),
+                Int(ceil((visibleTop + visibleHeight) / lineHeight)) + 1
+            )
+            let startOffset = cachedLineStarts.indices.contains(startLine) ? cachedLineStarts[startLine] : 0
+            let endOffset = (endLine + 1 < cachedLineStarts.count) ? cachedLineStarts[endLine + 1] : totalLength
+            let span = max(0, endOffset - startOffset)
+            let cap = SyntaxHighlighter.maxViewportHighlightUTF16Length
+            if span <= cap {
+                return NSRange(location: startOffset, length: span)
+            }
+            return NSRange(location: startOffset, length: min(cap, totalLength - startOffset))
+        }
+
+        let containerRect = CGRect(
+            x: 0,
+            y: visibleTop,
+            width: max(textContainer.size.width, bounds.width, 1),
+            height: visibleHeight
+        )
+        let glyphRange = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: containerRect, in: textContainer)
+        let resolvedGlyphs = glyphRange.length > 0
+            ? glyphRange
+            : layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        guard resolvedGlyphs.length > 0 else {
+            return NSRange(location: 0, length: min(totalLength, SyntaxHighlighter.maxViewportHighlightUTF16Length))
+        }
+        let chars = layoutManager.characterRange(forGlyphRange: resolvedGlyphs, actualGlyphRange: nil)
+        let nsText = textStorage.string as NSString
+        let lineStart = nsText.lineRange(for: NSRange(location: min(chars.location, totalLength), length: 0)).location
+        let rawEnd = min(NSMaxRange(chars), totalLength)
+        let lineEnd = rawEnd < totalLength
+            ? NSMaxRange(nsText.lineRange(for: NSRange(location: rawEnd, length: 0)))
+            : totalLength
+        let span = max(0, lineEnd - lineStart)
+        let cap = SyntaxHighlighter.maxViewportHighlightUTF16Length
+        return NSRange(location: lineStart, length: min(span, cap))
+    }
+
+    func refreshVisibleOverlays() {
+        updateOverlayView()
+        overlayView?.setNeedsDisplay()
         gutterView?.setNeedsDisplay()
     }
 
-    /// Repaint for a viewport move: the gutter always, the overlay layer only
-    /// when it has (or just had) something to show.
+    override func setNeedsDisplay() {
+        gutterView?.setNeedsDisplay()
+        updateOverlayView()
+        overlayView?.setNeedsDisplay()
+    }
+
+    /// Repaint for a viewport move: update gutter band & lightweight overlay
+    /// without invalidating `UITextView`'s backing store.
     private func setNeedsDisplayForViewportChange() {
         updateGutterView()
-        if hasScrollingOverlays || overlayDrawnLastPass {
-            super.setNeedsDisplay()
-        }
+        updateOverlayView()
     }
 
     override var textContainerInset: UIEdgeInsets {
@@ -1976,6 +2463,31 @@ final class LineNumberTextView: UITextView {
             layoutManager.delegate = gutterLayoutObserver
         }
         updateGutterView()
+        updateOverlayView()
+    }
+
+    private func updateOverlayView() {
+        guard window != nil else { return }
+        guard hasScrollingOverlays else {
+            overlayView?.isHidden = true
+            return
+        }
+        let overlay: EditorOverlayView
+        if let existing = overlayView {
+            overlay = existing
+        } else {
+            overlay = EditorOverlayView()
+            overlay.owner = self
+            addSubview(overlay)
+            overlayView = overlay
+            keepGutterOnTop()
+        }
+        overlay.isHidden = false
+        let targetFrame = CGRect(origin: bounds.origin, size: bounds.size)
+        if overlay.frame != targetFrame {
+            overlay.frame = targetFrame
+        }
+        overlay.setNeedsDisplay()
     }
 
     private func updateGutterView() {
@@ -1993,12 +2505,9 @@ final class LineNumberTextView: UITextView {
             gutter.owner = self
             addSubview(gutter)
             gutterView = gutter
+            keepGutterOnTop()
         }
         gutter.isHidden = false
-        // The gutter covers a band one viewport above and below the visible
-        // area and scrolls with the text, so it is repainted about once per
-        // screen of scrolling instead of on every frame. Horizontally it stays
-        // pinned to the visible left edge.
         let width = gutterWidth
         let visibleHeight = max(bounds.height, 1)
         let band = gutter.frame
@@ -2019,12 +2528,18 @@ final class LineNumberTextView: UITextView {
         gutter.setNeedsDisplay()
     }
 
-    /// TextKit adds its own content subviews; keep the gutter above the text
-    /// and the fold hit target above the gutter.
+    /// TextKit adds its own content subviews; keep overlays above text, the
+    /// gutter above overlays, and the fold hit target above the gutter.
     private func keepGutterOnTop() {
-        guard let gutterView, !gutterView.isHidden else { return }
-        bringSubviewToFront(gutterView)
-        if let foldGutterTapView { bringSubviewToFront(foldGutterTapView) }
+        if let overlayView, !overlayView.isHidden {
+            bringSubviewToFront(overlayView)
+        }
+        if let gutterView, !gutterView.isHidden {
+            bringSubviewToFront(gutterView)
+        }
+        if let foldGutterTapView, !foldGutterTapView.isHidden {
+            bringSubviewToFront(foldGutterTapView)
+        }
     }
 
     var showLineNumbers = true {
@@ -2102,6 +2617,7 @@ final class LineNumberTextView: UITextView {
 
     private var viewportHolds: Set<ViewportHold> = []
     private(set) var preservesViewport = false
+    private var prefersExactPreservedOffset = false
     private var isApplyingPreservedOffset = false
     private var preservedContentOffset: CGPoint = .zero
     private var viewportAnchorLine = 0
@@ -2137,6 +2653,7 @@ final class LineNumberTextView: UITextView {
         viewportHolds.remove(hold)
         preservesViewport = !viewportHolds.isEmpty
         if !preservesViewport {
+            prefersExactPreservedOffset = false
             captureViewportAnchor()
         }
     }
@@ -2182,6 +2699,12 @@ final class LineNumberTextView: UITextView {
         applyPreservedContentOffset(preservedContentOffset)
     }
 
+    func restoreExactContentOffset(_ offset: CGPoint) {
+        prefersExactPreservedOffset = true
+        preservedContentOffset = offset
+        applyPreservedContentOffset(offset)
+    }
+
     private func applyPreservedContentOffset(_ offset: CGPoint) {
         if textContainer.widthTracksTextView, offset.y > contentOffset.y + bounds.height {
             // UITextView records a restorable position on every offset change;
@@ -2215,11 +2738,14 @@ final class LineNumberTextView: UITextView {
         isApplyingPreservedOffset = false
     }
 
-    private func captureViewportAnchor() {
+    private func captureViewportAnchor(allowLayoutQuery: Bool = true) {
         guard !textContainer.widthTracksTextView else {
-            // Wrapped lines are not a fixed height. Keep the pixel offset;
-            // the click guard below still stops a hit from jumping to EOF.
-            viewportAnchorLocation = firstVisibleCharacterLocationByLayout()
+            // Wrapped lines are not a fixed height. Skip expensive
+            // `ensureLayout` calls on every 120Hz scroll frame; query layout
+            // only at discrete boundaries (hold, click, tab switch).
+            if allowLayoutQuery {
+                viewportAnchorLocation = firstVisibleCharacterLocationByLayout()
+            }
             viewportAnchorPixelDelta = 0
             preservedContentOffset = contentOffset
             return
@@ -2238,7 +2764,7 @@ final class LineNumberTextView: UITextView {
     }
 
     private func offsetForViewportAnchor() -> CGPoint {
-        if textContainer.widthTracksTextView {
+        if prefersExactPreservedOffset || textContainer.widthTracksTextView {
             return preservedContentOffset
         }
         let y = ViewportAnchorMath.contentOffsetY(
@@ -2318,6 +2844,35 @@ final class LineNumberTextView: UITextView {
 
     var hasColumnSelection: Bool { columnSelection?.ranges.isEmpty == false }
 
+    override func setContentOffset(_ contentOffset: CGPoint, animated: Bool) {
+        let requested = contentOffset
+        super.setContentOffset(requested, animated: animated)
+        // With `allowsNonContiguousLayout = true`, jumping across an unlaid-out
+        // hole can cause UITextView to resize `contentSize` and snap the offset
+        // back to 0 or the previous position. Once the first call fills that
+        // band, re-apply the requested offset so scrollbar drags never jump back.
+        if !animated, !preservesViewport, !isApplyingPreservedOffset,
+           textStorage.length > 0,
+           abs(self.contentOffset.y - requested.y) > max(uniformLineHeight() * 3, 48) {
+            let inset = adjustedContentInset
+            let minY = -inset.top
+            let maxY = max(minY, contentSize.height - bounds.height + inset.bottom)
+            if requested.y >= minY - 1, requested.y <= maxY + 1 {
+                let clamped = CGPoint(
+                    x: requested.x,
+                    y: min(max(requested.y, minY), maxY)
+                )
+                isApplyingPreservedOffset = true
+                super.setContentOffset(clamped, animated: false)
+                isApplyingPreservedOffset = false
+                captureViewportAnchor(allowLayoutQuery: false)
+                lastKnownContentOffset = self.contentOffset
+                setNeedsDisplayForViewportChange()
+                contentOffsetDidChange?(self.contentOffset)
+            }
+        }
+    }
+
     override var contentOffset: CGPoint {
         didSet {
             if preservesViewport, !isApplyingPreservedOffset {
@@ -2331,7 +2886,7 @@ final class LineNumberTextView: UITextView {
             } else if !isApplyingPreservedOffset, oldValue != contentOffset, !(clickCorrectionArmed && !clickIsDrag) {
                 // While a click is in flight, TextKit may assign an EOF offset.
                 // Capturing that would make the later correction restore the end.
-                captureViewportAnchor()
+                captureViewportAnchor(allowLayoutQuery: false)
             }
             lastKnownContentOffset = contentOffset
             updateFoldGutterTapView()
@@ -2707,9 +3262,10 @@ final class LineNumberTextView: UITextView {
     }
 
     private func isNewline(at index: Int) -> Bool {
-        guard index >= 0, index < textStorage.length else { return false }
-        let slice = textStorage.attributedSubstring(from: NSRange(location: index, length: 1)).string
-        return slice == "\n" || slice == "\r"
+        let source = textStorage.string as NSString
+        guard index >= 0, index < source.length else { return false }
+        let ch = source.character(at: index)
+        return ch == 10 || ch == 13
     }
 
     private func correctSelectionAfterClick(at point: CGPoint?) {
@@ -2755,7 +3311,7 @@ final class LineNumberTextView: UITextView {
 
     override func didAddSubview(_ subview: UIView) {
         super.didAddSubview(subview)
-        if subview !== gutterView, subview !== foldGutterTapView {
+        if subview !== gutterView, subview !== foldGutterTapView, subview !== overlayView {
             keepGutterOnTop()
         }
     }
@@ -2765,45 +3321,37 @@ final class LineNumberTextView: UITextView {
             foldGutterTapView?.isHidden = true
             return
         }
+        var created = false
         if foldGutterTapView == nil {
             let tapView = FoldGutterTapView()
             tapView.onTap = { [weak self, weak tapView] point in
                 guard let self, tapView != nil else { return }
-                // The recognizer reports a point in the overlay's local
-                // coordinate system. Convert it to the text view's
-                // coordinate system before resolving the document position;
-                // after scrolling, using the raw overlay point resolves the
-                // click against the wrong (usually top/root) line.
                 let textPoint = tapView?.convert(point, to: self) ?? point
                 self.toggleJSONFoldFromGutter(at: textPoint)
             }
             addSubview(tapView)
             foldGutterTapView = tapView
+            created = true
         }
-        // UIScrollView's bounds origin follows contentOffset (and may include
-        // adjusted insets). Pin to the actual bounds origin rather than
-        // duplicating contentOffset; this keeps the hit target aligned while
-        // scrolling and during the initial inset/layout pass.
-        // Keep the hit target at least as wide as the actual text inset.  The
-        // fold mark is drawn at the left edge of the line-number gutter, but
-        // the inset can be wider than `gutterWidth` while the font/line-count
-        // configuration is being applied.  A stale narrow overlay makes the
-        // visible minus sign look clickable while the touch is delivered to
-        // the text view underneath.
-        foldGutterTapView?.frame = CGRect(
+        let targetFrame = CGRect(
             x: bounds.minX,
             y: bounds.minY,
             width: max(gutterWidth, textContainerInset.left),
             height: bounds.height
         )
-        foldGutterTapView?.isHidden = false
-        if let foldGutterTapView { bringSubviewToFront(foldGutterTapView) }
+        if let tapView = foldGutterTapView {
+            if tapView.frame != targetFrame { tapView.frame = targetFrame }
+            if tapView.isHidden {
+                tapView.isHidden = false
+                created = true
+            }
+            if created { bringSubviewToFront(tapView) }
+        }
     }
 
-    override func draw(_ rect: CGRect) {
-        super.draw(rect)
-        overlayDrawnLastPass = hasScrollingOverlays
-        guard overlayDrawnLastPass else { return }
+    /// Called by `EditorOverlayView` with its context translated into this
+    /// view's content coordinates.
+    fileprivate func drawOverlays(in visibleRect: CGRect) {
         drawVirtualSelection()
         drawColumnSelection()
         drawMultiSelections()
@@ -2835,6 +3383,10 @@ final class LineNumberTextView: UITextView {
         ]
         // Monospaced digits: one measurement sizes every number.
         let digitSize = ("8" as NSString).size(withAttributes: attributes)
+        let symbolAttributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: max(font.pointSize - 2, 10), weight: .semibold),
+            .foregroundColor: editorPalette.gutterForeground
+        ]
         layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { [weak self] rect, _, _, glyphRange, _ in
             guard let self else { return }
             let characterIndex = min(
@@ -2851,10 +3403,6 @@ final class LineNumberTextView: UITextView {
                 guard self.cachedLineStarts[lineIndex] == characterIndex else { return }
             }
             let lineNumber = lineIndex + 1
-            // A collapsed region hides the child lines through its matching
-            // closing delimiter. Keep those rows visually empty in the
-            // gutter, just like mature code editors do; the opening row keeps
-            // its fold control.
             if self.isLineHiddenByJSONFold(lineNumber) { return }
             let value = "\(lineNumber)" as NSString
             let size = CGSize(width: digitSize.width * CGFloat(value.length), height: digitSize.height)
@@ -2864,13 +3412,7 @@ final class LineNumberTextView: UITextView {
             )
             value.draw(at: point, withAttributes: attributes)
             if self.jsonFoldingEnabled, self.jsonFoldRegions[lineNumber] != nil {
-                // Use the familiar +/- affordance used by Notepad++ and
-                // other source editors instead of decorative triangles.
                 let symbol = self.foldedJSONLines.contains(lineNumber) ? "+" : "−"
-                let symbolAttributes: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: max(font.pointSize - 2, 10), weight: .semibold),
-                    .foregroundColor: self.editorPalette.gutterForeground
-                ]
                 (symbol as NSString).draw(
                     at: CGPoint(x: originX + 3, y: point.y),
                     withAttributes: symbolAttributes
@@ -2895,6 +3437,10 @@ final class LineNumberTextView: UITextView {
             .font: UIFont.systemFont(ofSize: max(font.pointSize - 5, 7), weight: .medium),
             .foregroundColor: editorPalette.gutterForeground.withAlphaComponent(0.65)
         ]
+        let dot = "·" as NSString
+        let arrow = "→" as NSString
+        let dotSize = dot.size(withAttributes: attributes)
+        let arrowSize = arrow.size(withAttributes: attributes)
         var drawn = 0
         let end = min(NSMaxRange(characterRange), source.length)
         for index in characterRange.location..<end {
@@ -2904,13 +3450,14 @@ final class LineNumberTextView: UITextView {
             let glyphRange = layoutManager.glyphRange(forCharacterRange: NSRange(location: index, length: 1), actualCharacterRange: nil)
             guard glyphRange.length > 0 else { continue }
             let glyphRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-            let marker = value == 0x09 ? "→" : "·"
-            let size = (marker as NSString).size(withAttributes: attributes)
+            let isTab = value == 0x09
+            let marker = isTab ? arrow : dot
+            let size = isTab ? arrowSize : dotSize
             let point = CGPoint(
                 x: glyphRect.midX + textContainerInset.left - size.width / 2,
                 y: glyphRect.midY + textContainerInset.top - size.height / 2
             )
-            (marker as NSString).draw(at: point, withAttributes: attributes)
+            marker.draw(at: point, withAttributes: attributes)
             drawn += 1
         }
     }
@@ -2949,8 +3496,7 @@ final class LineNumberTextView: UITextView {
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.codeFoldStyle == style,
-                      self.jsonFoldGeneration == generation,
-                      self.text == source else { return }
+                      self.jsonFoldGeneration == generation else { return }
                 self.jsonFoldRegions = regions
                 self.foldedJSONLines = self.foldedJSONLines.filter { regions[$0] != nil }
                 self.reapplyJSONFoldingAttributes()
@@ -3050,7 +3596,7 @@ final class LineNumberTextView: UITextView {
     }
 
     private func logicalLineNumber(atUTF16Offset offset: Int) -> Int {
-        let clamped = min(max(offset, 0), (text as NSString).length)
+        let clamped = min(max(offset, 0), textStorage.length)
         let insertion = cachedLineStarts.partitioningIndex { $0 > clamped }
         return max(1, insertion)
     }
@@ -3129,19 +3675,11 @@ final class LineNumberTextView: UITextView {
     /// is how mature editors implement “fold current block”.
     func jsonFoldLine(containing selection: NSRange) -> Int? {
         guard jsonFoldingEnabled, !jsonFoldRegions.isEmpty else { return nil }
-        let sourceLength = (text as NSString).length
+        let sourceLength = textStorage.length
         let location = min(max(selection.location, 0), sourceLength)
         let selectionEnd = min(max(NSMaxRange(selection), location), sourceLength)
-        let currentLine = TextStatistics.lineAndColumn(in: text, utf16Location: location).line
-
-        // A fold range starts on the line *after* its opening delimiter.  A
-        // right-click on the opening line therefore cannot be tested using
-        // `range.location <= caret`; use that line's actual start as the
-        // header hit area instead.  The old implementation returned any
-        // region whose key matched the current line, even when the caret was
-        // on a different token; when the menu supplied a stale/whole-document
-        // selection this selected the root object and folded the entire tail.
         rebuildLineNumberCacheIfNeeded()
+        let currentLine = logicalLineNumber(atUTF16Offset: location)
         let currentLineStart = (currentLine > 0 && currentLine - 1 < cachedLineStarts.count)
             ? cachedLineStarts[currentLine - 1]
             : 0
@@ -3375,20 +3913,42 @@ final class LineNumberTextView: UITextView {
 
     func replaceMultiSelections(with replacement: String) {
         guard hasMultiSelections else { return }
-        let previousText = text ?? ""
-        let mutable = NSMutableString(string: previousText)
-        let ordered = multiSelections.sorted { $0.location > $1.location }
+        let source = textStorage.string as NSString
+        let totalLength = source.length
+        let ordered = multiSelections.sorted { $0.location < $1.location }
+        guard let first = ordered.first, let last = ordered.last else { return }
+        let affectedStart = min(max(0, first.location), totalLength)
+        let affectedEnd = min(max(affectedStart, NSMaxRange(last)), totalLength)
+        let affectedRange = NSRange(location: affectedStart, length: affectedEnd - affectedStart)
+        let replacementUTF16Length = (replacement as NSString).length
+
+        var chunks: [String] = []
+        chunks.reserveCapacity(ordered.count * 2 + 1)
         var nextCarets: [NSRange] = []
-        for range in ordered {
-            let safe = NSIntersectionRange(range, NSRange(location: 0, length: mutable.length))
-            guard safe.location != NSNotFound else { continue }
-            mutable.replaceCharacters(in: safe, with: replacement)
-            nextCarets.append(NSRange(location: safe.location + (replacement as NSString).length, length: 0))
+        nextCarets.reserveCapacity(ordered.count)
+        var cursor = affectedStart
+        var delta = 0
+
+        for rawRange in ordered {
+            let loc = min(max(cursor, rawRange.location), totalLength)
+            let len = min(max(0, rawRange.length), totalLength - loc)
+            if loc > cursor {
+                chunks.append(source.substring(with: NSRange(location: cursor, length: loc - cursor)))
+            }
+            chunks.append(replacement)
+            nextCarets.append(NSRange(location: loc + delta + replacementUTF16Length, length: 0))
+            delta += replacementUTF16Length - len
+            cursor = loc + len
         }
-        let updated = mutable as String
-        text = updated
-        invalidateLineNumberCache()
-        nextCarets.sort { $0.location < $1.location }
+        if cursor < affectedEnd {
+            chunks.append(source.substring(with: NSRange(location: cursor, length: affectedEnd - cursor)))
+        }
+        let replacementText = chunks.joined()
+        applyMinimalSliceEdit(
+            affectedRange: affectedRange,
+            replacementText: replacementText,
+            actionName: "多光标编辑"
+        )
         multiSelections = nextCarets
         selectedRange = nextCarets.last ?? selectedRange
         setNeedsDisplay()
@@ -3397,23 +3957,33 @@ final class LineNumberTextView: UITextView {
 
     private func drawMultiSelections() {
         guard hasMultiSelections else { return }
+        let visibleRange = visibleCharacterRangeForOverlay()
+        guard visibleRange.length > 0 else { return }
+        let visibleEnd = NSMaxRange(visibleRange)
+
         let fillColor = UIColor.systemTeal.withAlphaComponent(0.30)
         fillColor.setFill()
-        for range in multiSelections where !NSEqualRanges(range, selectedRange) {
-            guard range.length > 0,
-                  let start = position(from: beginningOfDocument, offset: range.location),
-                  let end = position(from: start, offset: range.length),
-                  let textRange = textRange(from: start, to: end)
-            else { continue }
-            for selectionRect in selectionRects(for: textRange) where !selectionRect.rect.isNull {
-                UIRectFill(selectionRect.rect)
+        let lineHeight = font?.lineHeight ?? 14
+        let startIndex = firstIndexIntersecting(visibleRange.location, in: multiSelections)
+        var idx = startIndex
+        while idx < multiSelections.count {
+            let range = multiSelections[idx]
+            if range.location > visibleEnd { break }
+            idx += 1
+            if range.length > 0 {
+                guard !NSEqualRanges(range, selectedRange),
+                      let start = position(from: beginningOfDocument, offset: range.location),
+                      let end = position(from: start, offset: range.length),
+                      let textRange = textRange(from: start, to: end)
+                else { continue }
+                for selectionRect in selectionRects(for: textRange) where !selectionRect.rect.isNull {
+                    UIRectFill(selectionRect.rect)
+                }
+            } else {
+                guard let start = position(from: beginningOfDocument, offset: range.location) else { continue }
+                let caret = caretRect(for: start)
+                UIRectFill(CGRect(x: caret.minX, y: caret.minY, width: 2, height: max(caret.height, lineHeight)))
             }
-        }
-        // Zero-length carets get a thin vertical bar.
-        for range in multiSelections where range.length == 0 {
-            guard let start = position(from: beginningOfDocument, offset: range.location) else { continue }
-            let caret = caretRect(for: start)
-            UIRectFill(CGRect(x: caret.minX, y: caret.minY, width: 2, height: max(caret.height, font?.lineHeight ?? 14)))
         }
     }
 
@@ -3492,7 +4062,7 @@ final class LineNumberTextView: UITextView {
             return
         }
         if hasMultiSelections {
-            let source = text as NSString
+            let source = textStorage.string as NSString
             UIPasteboard.general.string = multiSelections.map { range in
                 guard NSMaxRange(range) <= source.length else { return "" }
                 return source.substring(with: range)
@@ -3503,7 +4073,7 @@ final class LineNumberTextView: UITextView {
             super.copy(sender)
             return
         }
-        let source = text as NSString
+        let source = textStorage.string as NSString
         UIPasteboard.general.string = selection.ranges.map { range in
             guard NSMaxRange(range) <= source.length else { return "" }
             return source.substring(with: range)
@@ -3512,6 +4082,7 @@ final class LineNumberTextView: UITextView {
 
     override func cut(_ sender: Any?) {
         if virtualSelectionRange != nil {
+            copy(sender)
             replaceVirtualSelection(with: "")
             return
         }
@@ -3594,9 +4165,25 @@ final class LineNumberTextView: UITextView {
 
     private func replaceVirtualSelection(with replacement: String) {
         guard let range = virtualSelectionRange else { return }
-        let sourceLength = (text as NSString).length
+        let sourceLength = textStorage.length
         guard range.location == 0, range.length == sourceLength else {
             clearVirtualSelection()
+            return
+        }
+        let replacementLength = (replacement as NSString).length
+        // Always bypass `UITextView.replace(_:withText:)` for large buffers:
+        // its smart-punctuation pass stalls the main thread for tens of seconds.
+        if sourceLength + replacementLength >= LargeFilePolicy.largeReplacementUTF16Threshold {
+            clearVirtualSelection(notify: false)
+            _ = replaceLargeRange(
+                range,
+                with: replacement,
+                selectsResult: false,
+                actionName: replacement.isEmpty ? "删除" : "替换"
+            )
+            let finalCaret = NSRange(location: replacementLength, length: 0)
+            selectedRange = finalCaret
+            onVirtualSelectionChanged?(finalCaret)
             return
         }
         guard let start = position(from: beginningOfDocument, offset: 0),
@@ -3605,62 +4192,85 @@ final class LineNumberTextView: UITextView {
         else { return }
         replace(textRange, withText: replacement)
         clearVirtualSelection()
-        selectedRange = NSRange(location: (replacement as NSString).length, length: 0)
+        selectedRange = NSRange(location: replacementLength, length: 0)
     }
 
     func replaceColumnSelections(with replacement: String) {
         guard let selection = columnSelection, !selection.ranges.isEmpty else { return }
-        let previousText = text ?? ""
-        let replacementLines = replacement.components(separatedBy: .newlines)
-        let distributesLines = replacementLines.count == selection.ranges.count
-        let firstLine = TextStatistics.lineAndColumn(
-            in: previousText,
-            utf16Location: selection.ranges.first?.location ?? 0
-        ).line - 1
-        let lastLine = TextStatistics.lineAndColumn(
-            in: previousText,
-            utf16Location: selection.ranges.last?.location ?? 0
-        ).line - 1
-        let mutable = NSMutableString(string: previousText)
+        rebuildLineNumberCacheIfNeeded()
+        guard let plan = RectangularSelectionEngine.planReplacement(
+            in: textStorage.string as NSString,
+            lineStarts: cachedLineStarts,
+            selection: selection,
+            with: replacement
+        ) else { return }
 
-        for (index, range) in selection.ranges.enumerated().reversed() {
-            guard range.location <= mutable.length else { continue }
-            var value = distributesLines ? replacementLines[index] : replacement
-            if !value.isEmpty {
-                let lineRange = mutable.lineRange(for: NSRange(location: range.location, length: 0))
-                let existingColumn = range.location - lineRange.location
-                if existingColumn < selection.startColumn {
-                    value = String(repeating: " ", count: selection.startColumn - existingColumn) + value
-                }
-            }
-            let safeLength = min(range.length, mutable.length - range.location)
-            mutable.replaceCharacters(in: NSRange(location: range.location, length: safeLength), with: value)
-        }
-
-        undoManager?.registerUndo(withTarget: self) { target in
-            target.restoreTextForColumnUndo(previousText)
-        }
-        text = mutable as String
-        invalidateLineNumberCache()
-        selectedRange = NSRange(
-            location: min(selection.ranges.first?.location ?? 0, mutable.length),
-            length: 0
+        applyMinimalSliceEdit(
+            affectedRange: plan.affectedRange,
+            replacementText: plan.replacementText,
+            actionName: "列编辑"
         )
-        let replacementIsUniform = !distributesLines || Set(replacementLines).count <= 1
-        if replacementIsUniform {
-            let insertedValue = distributesLines ? (replacementLines.first ?? "") : replacement
-            let caretColumn = selection.startColumn + insertedValue.utf16.count
-            let nextSelection = RectangularSelectionEngine.selection(
-                in: mutable as String,
-                startLine: firstLine,
-                endLine: lastLine,
-                startColumn: caretColumn,
-                endColumn: caretColumn
-            )
-            setColumnSelection(nextSelection)
+        selectedRange = NSRange(location: min(plan.caretLocation, textStorage.length), length: 0)
+        if let next = plan.nextSelection {
+            setColumnSelection(next)
         } else {
             clearColumnSelection()
         }
+        columnTextDidChange?()
+    }
+
+    /// Replaces only `affectedRange` in `textStorage` and records only that
+    /// minimal slice in the undo manager (instead of retaining full-document
+    /// copies on every column/multi-cursor keystroke).
+    private func applyMinimalSliceEdit(
+        affectedRange: NSRange,
+        replacementText: String,
+        actionName: String
+    ) {
+        let source = textStorage.string as NSString
+        let safeRange = NSIntersectionRange(affectedRange, NSRange(location: 0, length: source.length))
+        let previousSlice = source.substring(with: safeRange)
+        let replacementLen = (replacementText as NSString).length
+        let newRange = NSRange(location: safeRange.location, length: replacementLen)
+
+        undoManager?.registerUndo(withTarget: self) { target in
+            target.restoreSliceForUndo(range: newRange, restoredText: previousSlice, actionName: actionName)
+        }
+        undoManager?.setActionName(actionName)
+
+        let baselineAttrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? UIFont.monospacedSystemFont(ofSize: 15, weight: .regular),
+            .foregroundColor: editorPalette.foreground
+        ]
+        textStorage.beginEditing()
+        textStorage.replaceCharacters(in: safeRange, with: NSAttributedString(string: replacementText, attributes: baselineAttrs))
+        textStorage.endEditing()
+        invalidateLineNumberCache()
+    }
+
+    private func restoreSliceForUndo(range: NSRange, restoredText: String, actionName: String) {
+        let source = textStorage.string as NSString
+        let safeRange = NSIntersectionRange(range, NSRange(location: 0, length: source.length))
+        let currentSlice = source.substring(with: safeRange)
+        let restoredLen = (restoredText as NSString).length
+        let redoRange = NSRange(location: safeRange.location, length: restoredLen)
+
+        undoManager?.registerUndo(withTarget: self) { target in
+            target.restoreSliceForUndo(range: redoRange, restoredText: currentSlice, actionName: actionName)
+        }
+        undoManager?.setActionName(actionName)
+
+        let baselineAttrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? UIFont.monospacedSystemFont(ofSize: 15, weight: .regular),
+            .foregroundColor: editorPalette.foreground
+        ]
+        textStorage.beginEditing()
+        textStorage.replaceCharacters(in: safeRange, with: NSAttributedString(string: restoredText, attributes: baselineAttrs))
+        textStorage.endEditing()
+        invalidateLineNumberCache()
+        selectedRange = NSRange(location: min(safeRange.location, textStorage.length), length: 0)
+        clearColumnSelection()
+        clearMultiSelections()
         columnTextDidChange?()
     }
 
@@ -3734,12 +4344,45 @@ final class LineNumberTextView: UITextView {
         columnTextDidChange?()
     }
 
+    private func visibleCharacterRangeForOverlay() -> NSRange {
+        guard textStorage.length > 0 else { return NSRange(location: 0, length: 0) }
+        let visibleRect = CGRect(origin: contentOffset, size: bounds.size)
+        let containerRect = visibleRect.offsetBy(dx: -textContainerInset.left, dy: -textContainerInset.top)
+        let glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        guard glyphRange.length > 0 else { return NSRange(location: 0, length: 0) }
+        return layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+    }
+
+    private func firstIndexIntersecting(_ location: Int, in ranges: [NSRange]) -> Int {
+        var low = 0
+        var high = ranges.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if NSMaxRange(ranges[mid]) < location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
     private func drawColumnSelection() {
-        guard let selection = columnSelection else { return }
+        guard let selection = columnSelection, !selection.ranges.isEmpty else { return }
+        let visibleRange = visibleCharacterRangeForOverlay()
+        guard visibleRange.length > 0 else { return }
+        let visibleEnd = NSMaxRange(visibleRange)
+
         let fillColor = UIColor.systemGreen.withAlphaComponent(0.28)
         fillColor.setFill()
+        let lineHeight = font?.lineHeight ?? 14
 
-        for range in selection.ranges {
+        let startIndex = firstIndexIntersecting(visibleRange.location, in: selection.ranges)
+        var idx = startIndex
+        while idx < selection.ranges.count {
+            let range = selection.ranges[idx]
+            if range.location > visibleEnd { break }
+            idx += 1
             guard
                 let start = position(from: beginningOfDocument, offset: range.location),
                 let end = position(from: start, offset: range.length),
@@ -3748,7 +4391,7 @@ final class LineNumberTextView: UITextView {
 
             if range.length == 0 {
                 let caret = caretRect(for: start)
-                UIRectFill(CGRect(x: caret.minX, y: caret.minY, width: 2, height: max(caret.height, font?.lineHeight ?? 14)))
+                UIRectFill(CGRect(x: caret.minX, y: caret.minY, width: 2, height: max(caret.height, lineHeight)))
             } else {
                 for selectionRect in selectionRects(for: textRange) where !selectionRect.rect.isNull {
                     UIRectFill(selectionRect.rect)
@@ -3844,6 +4487,33 @@ private final class FoldGutterTapView: UIControl {
         super.endTracking(touch, with: event)
         guard let touch else { return }
         onTap?(touch.location(in: self))
+    }
+}
+
+/// Lightweight viewport-sized overlay view that renders paint-only editor
+/// layers (virtual Select All, column selection, multi-carets, whitespace) so
+/// scrolling never triggers `UITextView.setNeedsDisplay()`.
+private final class EditorOverlayView: UIView {
+    weak var owner: LineNumberTextView?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let owner, owner.hasScrollingOverlays, let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.translateBy(x: -frame.minX, y: -frame.minY)
+        owner.drawOverlays(in: frame)
+        context.restoreGState()
     }
 }
 

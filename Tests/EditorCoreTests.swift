@@ -693,4 +693,83 @@ final class EditorCoreTests: XCTestCase {
         XCTAssertEqual(releases.last?.sections.first?.title, "其他改进")
         XCTAssertEqual(releases.last?.sections.first?.items, ["首个稳定版本。"]) 
     }
+
+    func testLineStartIndexMatchesUTF16OffsetsAndStaysFastOnLargeText() {
+        let sample = "第一行😀\nsecond\n第三行"
+        let index = LineStartIndex(text: sample)
+        XCTAssertEqual(index.lineCount, 3)
+        XCTAssertEqual(index.utf16Length, (sample as NSString).length)
+        let pos = index.lineAndColumn(atUTF16Location: 6)
+        XCTAssertEqual(pos.line, 2)
+        XCTAssertEqual(pos.column, 1)
+
+        let large = String(repeating: "key_01: \"value😀\"\n", count: 50_000)
+        let started = Date()
+        let largeIndex = LineStartIndex(text: large)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertEqual(largeIndex.lineCount, 50_001)
+        XCTAssertEqual(largeIndex.lineNumber(atUTF16Offset: largeIndex.utf16Length), 50_001)
+        XCTAssertLessThan(elapsed, 0.5)
+    }
+
+    func testSearchReplaceAllScalesLinearlyForManyMatches() throws {
+        let text = String(repeating: "foo bar foo baz\n", count: 10_000)
+        let started = Date()
+        let result = try SearchEngine.replaceAll(
+            in: text,
+            query: "foo",
+            replacement: "qux",
+            options: SearchOptions()
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertEqual(result.count, 20_000)
+        XCTAssertFalse(result.text.contains("foo"))
+        XCTAssertLessThan(elapsed, 1.0)
+    }
+
+    func testRectangularSelectionPlanReplacementPadsShortLinesAndUpdatesCarets() {
+        let text = "a\nlong\nx"
+        let index = LineStartIndex(text: text)
+        let nsText = text as NSString
+        let selection = RectangularSelectionEngine.selection(
+            in: nsText,
+            lineStarts: index.starts,
+            startLine: 0,
+            endLine: 2,
+            startColumn: 2,
+            endColumn: 2
+        )
+        let plan = RectangularSelectionEngine.planReplacement(
+            in: nsText,
+            lineStarts: index.starts,
+            selection: selection,
+            with: "|"
+        )
+        XCTAssertNotNil(plan)
+        if let plan {
+            let applied = nsText.replacingCharacters(in: plan.affectedRange, with: plan.replacementText)
+            XCTAssertEqual(applied, "a |\nlo|ng\nx |")
+            XCTAssertEqual(plan.nextSelection?.startColumn, 3)
+            XCTAssertEqual(plan.nextSelection?.endColumn, 3)
+            XCTAssertEqual(plan.nextSelection?.ranges.count, 3)
+        }
+    }
+
+    func testLargeDocumentColumnDragSelectionStaysSubFrame() {
+        let text = String(repeating: "column_0123456789\n", count: 30_000)
+        let index = LineStartIndex(text: text)
+        let nsText = text as NSString
+        let started = Date()
+        let rect = RectangularSelectionEngine.selection(
+            in: nsText,
+            lineStarts: index.starts,
+            anchor: index.starts[10_000] + 2,
+            head: index.starts[10_100] + 8
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertEqual(rect.ranges.count, 101)
+        XCTAssertEqual(rect.startColumn, 2)
+        XCTAssertEqual(rect.endColumn, 8)
+        XCTAssertLessThan(elapsed, 0.05)
+    }
 }

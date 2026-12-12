@@ -99,61 +99,158 @@ private extension UIColor {
 }
 
 enum SyntaxHighlighter {
-    /// JSON files up to roughly 2 MB receive full lexical colouring. This is
-    /// large enough for the common 劳动信息表.json document while avoiding a
-    /// regex pass over arbitrarily huge files.
+    /// JSON files up to roughly 2 MB receive full lexical colouring. With
+    /// viewport-scoped temporary attributes, large documents stay responsive
+    /// while scrolling and typing.
     static let jsonHighlightUTF16Limit = 2_000_000
+    /// Maximum UTF-16 span highlighted in a single viewport pass so even a
+    /// multi-megabyte minified single-line file never stalls the main thread.
+    static let maxViewportHighlightUTF16Length = 65_536
 
+    private enum ColorRole {
+        case keyword, string, number, comment, type, tag
+
+        func color(in palette: EditorPalette) -> UIColor {
+            switch self {
+            case .keyword: palette.keyword
+            case .string: palette.string
+            case .number: palette.number
+            case .comment: palette.comment
+            case .type: palette.type
+            case .tag: palette.tag
+            }
+        }
+    }
+
+    private struct CompiledRule {
+        let regex: NSRegularExpression
+        let role: ColorRole
+    }
+
+    private static let compiledRulesByLanguage: [SyntaxLanguage: [CompiledRule]] = {
+        var table: [SyntaxLanguage: [CompiledRule]] = [:]
+        for language in SyntaxLanguage.allCases {
+            table[language] = buildRules(for: language)
+        }
+        return table
+    }()
+
+    private static func buildRules(for language: SyntaxLanguage) -> [CompiledRule] {
+        var rules: [CompiledRule] = []
+        func add(_ pattern: String, role: ColorRole, options: NSRegularExpression.Options = []) {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: options) {
+                rules.append(CompiledRule(regex: regex, role: role))
+            }
+        }
+
+        if !language.keywords.isEmpty {
+            let escaped = language.keywords.map(NSRegularExpression.escapedPattern).joined(separator: "|")
+            add(#"\b(?:\#(escaped))\b"#, role: .keyword, options: language == .sql ? .caseInsensitive : [])
+        }
+
+        add(#"\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b"#, role: .number)
+
+        switch language {
+        case .html, .xml:
+            add(#"</?[A-Za-z][^>]*>"#, role: .tag)
+            add(#""[^"]*"|'[^']*'"#, role: .string)
+            add(#"<!--[\s\S]*?-->"#, role: .comment)
+        case .css:
+            add(#"[.#]?[A-Za-z_-][A-Za-z0-9_-]*(?=\s*\{)"#, role: .tag)
+            add(#""[^"]*"|'[^']*'"#, role: .string)
+            add(#"/\*[\s\S]*?\*/"#, role: .comment)
+        case .markdown:
+            add(#"(?m)^#{1,6}\s.*$"#, role: .keyword)
+            add(#"`{1,3}[^`]+`{1,3}"#, role: .string)
+            add(#"\*\*[^*]+\*\*|__[^_]+__"#, role: .type)
+            add(#"(?m)^>\s.*$"#, role: .comment)
+        case .json, .jsonc:
+            add(#""(?:\\.|[^"\\])*""#, role: .string)
+            // Re-apply keys after strings so keys retain their distinct color.
+            add(#""(?:\\.|[^"\\])*"(?=\s*:)"#, role: .tag)
+            add(#"\b(?:true|false|null)\b"#, role: .keyword)
+            add(#"//.*?$|/\*[\s\S]*?\*/"#, role: .comment, options: .anchorsMatchLines)
+        case .toml, .python, .shell, .yaml:
+            add(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, role: .string)
+            add(#"(?m)#.*$"#, role: .comment)
+        case .plainText:
+            add(#"(?m)#.*$"#, role: .comment)
+            add(#"//.*?$|/\*[\s\S]*?\*/"#, role: .comment, options: .anchorsMatchLines)
+        default:
+            add(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, role: .string)
+            add(#"//.*?$|/\*[\s\S]*?\*/"#, role: .comment, options: .anchorsMatchLines)
+        }
+        return rules
+    }
+
+    /// Highlights only `characterRange` (capped to one viewport band) inside a
+    /// single `NSTextStorage` editing batch so large documents stay responsive
+    /// on Mac Catalyst (where UIKit's `NSLayoutManager` has no temporary
+    /// attribute API).
+    static func applyTemporary(
+        to textView: UITextView,
+        language: SyntaxLanguage,
+        palette: EditorPalette,
+        characterRange: NSRange,
+        foldedRanges: [NSRange] = []
+    ) {
+        let storage = textView.textStorage
+        let totalLength = storage.length
+        guard totalLength > 0 else { return }
+        let safeRange = NSIntersectionRange(characterRange, NSRange(location: 0, length: totalLength))
+        guard safeRange.length > 0 else { return }
+
+        // Cap per-pass span so a single multi-megabyte line stays interactive.
+        let effectiveRange = NSRange(
+            location: safeRange.location,
+            length: min(safeRange.length, maxViewportHighlightUTF16Length)
+        )
+        let source = storage.string
+
+        storage.beginEditing()
+        storage.addAttribute(.foregroundColor, value: palette.foreground, range: effectiveRange)
+
+        if let rules = compiledRulesByLanguage[language], !rules.isEmpty {
+            for rule in rules {
+                let color = rule.role.color(in: palette)
+                rule.regex.enumerateMatches(in: source, options: [], range: effectiveRange) { result, _, _ in
+                    guard let result, result.range.length > 0 else { return }
+                    storage.addAttribute(.foregroundColor, value: color, range: result.range)
+                }
+            }
+        }
+
+        // Keep collapsed fold regions hidden (clear foreground in storage).
+        for folded in foldedRanges {
+            let overlap = NSIntersectionRange(folded, effectiveRange)
+            if overlap.length > 0 {
+                storage.addAttribute(.foregroundColor, value: UIColor.clear, range: overlap)
+            }
+        }
+        storage.endEditing()
+    }
+
+    /// Legacy entry point kept for compatibility; updates baseline typing
+    /// attributes and highlights the visible viewport.
     static func apply(
         to textView: UITextView,
         language: SyntaxLanguage,
         font: UIFont,
         palette: EditorPalette
     ) {
-        let storage = textView.textStorage
-        let fullRange = NSRange(location: 0, length: storage.length)
-        guard fullRange.length > 0 else {
-            textView.typingAttributes = [
-                .font: font,
-                .foregroundColor: palette.foreground
-            ]
-            return
-        }
-
-        storage.beginEditing()
-        storage.setAttributes([
-            .font: font,
-            .foregroundColor: palette.foreground
-        ], range: fullRange)
-
-        // JSON gets an explicit higher limit so keys, strings and values stay
-        // distinguishable in normal large documents. Other languages keep the
-        // conservative limit to preserve large-file open responsiveness.
-        let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: fullRange.length)
-        let canHighlight = !LargeFilePolicy.disablesSyntaxHighlight(tier, language: language)
-            && (fullRange.length <= LargeFilePolicy.largeUTF16Threshold
-                || ((language == .json || language == .jsonc)
-                    && LargeFilePolicy.allowsJSONHighlight(utf16Length: fullRange.length)))
-        if canHighlight {
-            highlightPatterns(
-                language: language,
-                in: storage.string,
-                storage: storage,
-                palette: palette
-            )
-        }
-        storage.endEditing()
-
         textView.typingAttributes = [
             .font: font,
             .foregroundColor: palette.foreground
         ]
+        let length = textView.textStorage.length
+        guard length > 0 else { return }
+        let range = NSRange(location: 0, length: min(length, maxViewportHighlightUTF16Length))
+        applyTemporary(to: textView, language: language, palette: palette, characterRange: range)
     }
 
-    /// Highlights the matching JSON/object delimiter when the caret is on a
-    /// brace (or immediately after one). This follows the familiar
-    /// Notepad++ brace-matching behavior and is deliberately lexical so braces
-    /// inside strings and comments are ignored.
+    /// Highlights the matching delimiter by updating only the previously
+    /// highlighted pair and the new pair in `NSTextStorage`, scanning locally
+    /// from the caret for large buffers so cursor movement stays instant.
     @discardableResult
     static func highlightMatchingBrackets(
         in textView: UITextView,
@@ -164,6 +261,65 @@ enum SyntaxHighlighter {
         let storage = textView.textStorage
         let fullRange = NSRange(location: 0, length: storage.length)
         guard fullRange.length > 0 else { return [] }
+
+        let text = storage.string as NSString
+        let length = text.length
+        let opening: [unichar: unichar] = [123: 125, 91: 93, 40: 41]
+        let closing: [unichar: unichar] = [125: 123, 93: 91, 41: 40]
+
+        var candidate: Int?
+        var candidateChar: unichar = 0
+        for position in [selection.location, selection.location - 1] where position >= 0 && position < length {
+            let value = text.character(at: position)
+            if opening[value] != nil || closing[value] != nil {
+                candidate = position
+                candidateChar = value
+                break
+            }
+        }
+
+        var matchPair: (NSRange, NSRange)?
+        if let candidate {
+            let matchLocation: Int?
+            if length <= 65_536 {
+                matchLocation = lexicalBracketMatch(in: text, candidate: candidate, opening: opening, closing: closing)
+            } else if let targetClose = opening[candidateChar] {
+                matchLocation = localForwardBracketMatch(
+                    in: text,
+                    from: candidate,
+                    open: candidateChar,
+                    close: targetClose,
+                    maxScan: 200_000
+                )
+            } else if let targetOpen = closing[candidateChar] {
+                matchLocation = localBackwardBracketMatch(
+                    in: text,
+                    from: candidate,
+                    open: targetOpen,
+                    close: candidateChar,
+                    maxScan: 200_000
+                )
+            } else {
+                matchLocation = nil
+            }
+
+            if let matchLocation {
+                matchPair = (
+                    NSRange(location: candidate, length: 1),
+                    NSRange(location: matchLocation, length: 1)
+                )
+            }
+        }
+
+        // Fast path: nothing to clear and no bracket adjacent to the caret.
+        if previousRanges.isEmpty && matchPair == nil {
+            return []
+        }
+
+        let editor = textView as? LineNumberTextView
+        let savedOffset = textView.contentOffset
+        editor?.beginPreservingViewport(.highlight)
+        storage.beginEditing()
         for range in previousRanges {
             let safe = NSIntersectionRange(range, fullRange)
             if safe.length > 0 {
@@ -171,31 +327,37 @@ enum SyntaxHighlighter {
                 storage.removeAttribute(.underlineStyle, range: safe)
             }
         }
-
-        let text = storage.string as NSString
-        let opening: [unichar: unichar] = [123: 125, 91: 93, 40: 41]
-        let closing: [unichar: unichar] = [125: 123, 93: 91, 41: 40]
-        // A tap can leave the insertion point immediately before *or* after
-        // the delimiter depending on which side of the glyph was hit. Try
-        // both adjacent UTF-16 positions, matching Notepad++'s forgiving
-        // brace-caret behaviour instead of requiring an exact selection.
-        var candidate: Int?
-        let nearby = [selection.location, selection.location - 1]
-        for position in nearby where position >= 0 && position < text.length {
-            let value = text.character(at: position)
-            if opening[value] != nil || closing[value] != nil {
-                candidate = position
-                break
-            }
+        var applied: [NSRange] = []
+        if let (first, second) = matchPair {
+            let highlight = palette.type.withAlphaComponent(0.24)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .backgroundColor: highlight,
+                .underlineStyle: NSUnderlineStyle.single.rawValue
+            ]
+            storage.addAttributes(attrs, range: first)
+            storage.addAttributes(attrs, range: second)
+            applied = [first, second]
         }
-        guard let candidate else { return [] }
+        storage.endEditing()
+        if textView.contentOffset != savedOffset {
+            textView.setContentOffset(savedOffset, animated: false)
+        }
+        editor?.endPreservingViewport(.highlight)
+        return applied
+    }
 
+    private static func lexicalBracketMatch(
+        in text: NSString,
+        candidate: Int,
+        opening: [unichar: unichar],
+        closing: [unichar: unichar]
+    ) -> Int? {
+        let length = text.length
         var stack: [(character: unichar, location: Int)] = []
-        var matchLocation: Int?
         var index = 0
         var inString = false
         var escaped = false
-        while index < text.length {
+        while index < length {
             let character = text.character(at: index)
             if inString {
                 if escaped { escaped = false }
@@ -205,16 +367,16 @@ enum SyntaxHighlighter {
                 continue
             }
             if character == 34 { inString = true; index += 1; continue }
-            if character == 47, index + 1 < text.length {
+            if character == 47, index + 1 < length {
                 let next = text.character(at: index + 1)
                 if next == 47 {
                     index += 2
-                    while index < text.length, text.character(at: index) != 10 { index += 1 }
+                    while index < length, text.character(at: index) != 10 { index += 1 }
                     continue
                 }
                 if next == 42 {
                     index += 2
-                    while index + 1 < text.length {
+                    while index + 1 < length {
                         if text.character(at: index) == 42, text.character(at: index + 1) == 47 {
                             index += 2
                             break
@@ -230,90 +392,94 @@ enum SyntaxHighlighter {
                 if let last = stack.last, last.character == expectedOpening {
                     let pair = (last.location, index)
                     stack.removeLast()
-                    if candidate == pair.0 { matchLocation = pair.1; break }
-                    if candidate == pair.1 { matchLocation = pair.0; break }
+                    if candidate == pair.0 { return pair.1 }
+                    if candidate == pair.1 { return pair.0 }
                 }
             }
             index += 1
         }
-        guard let matchLocation else { return [] }
-        let highlight = palette.type.withAlphaComponent(0.24)
-        for location in [candidate, matchLocation] {
-            storage.addAttributes([
-                .backgroundColor: highlight,
-                .underlineStyle: NSUnderlineStyle.single.rawValue
-            ], range: NSRange(location: location, length: 1))
-        }
-        return [NSRange(location: candidate, length: 1), NSRange(location: matchLocation, length: 1)]
+        return nil
     }
 
-    private static func highlightPatterns(
-        language: SyntaxLanguage,
-        in text: String,
-        storage: NSTextStorage,
-        palette: EditorPalette
-    ) {
-        let fullRange = NSRange(location: 0, length: (text as NSString).length)
-
-        if !language.keywords.isEmpty {
-            let escaped = language.keywords.map(NSRegularExpression.escapedPattern).joined(separator: "|")
-            apply(#"\b(?:\#(escaped))\b"#, color: palette.keyword, to: storage, in: fullRange,
-                  options: language == .sql ? .caseInsensitive : [])
+    private static func localForwardBracketMatch(
+        in text: NSString,
+        from start: Int,
+        open: unichar,
+        close: unichar,
+        maxScan: Int
+    ) -> Int? {
+        let limit = min(text.length, start + maxScan)
+        var depth = 0
+        var inString = false
+        var escaped = false
+        let chunk = 4_096
+        var buffer = [unichar](repeating: 0, count: chunk)
+        var offset = start
+        while offset < limit {
+            let count = min(chunk, limit - offset)
+            text.getCharacters(&buffer, range: NSRange(location: offset, length: count))
+            for i in 0..<count {
+                let ch = buffer[i]
+                if inString {
+                    if escaped { escaped = false }
+                    else if ch == 92 { escaped = true }
+                    else if ch == 34 { inString = false }
+                    continue
+                }
+                if ch == 34 { inString = true; continue }
+                if ch == open {
+                    depth += 1
+                } else if ch == close {
+                    depth -= 1
+                    if depth == 0 { return offset + i }
+                }
+            }
+            offset += count
         }
-
-        apply(#"\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b"#, color: palette.number, to: storage, in: fullRange)
-
-        switch language {
-        case .html, .xml:
-            apply(#"</?[A-Za-z][^>]*>"#, color: palette.tag, to: storage, in: fullRange)
-            apply(#""[^"]*"|'[^']*'"#, color: palette.string, to: storage, in: fullRange)
-            apply(#"<!--[\s\S]*?-->"#, color: palette.comment, to: storage, in: fullRange)
-        case .css:
-            apply(#"[.#]?[A-Za-z_-][A-Za-z0-9_-]*(?=\s*\{)"#, color: palette.tag, to: storage, in: fullRange)
-            apply(#""[^"]*"|'[^']*'"#, color: palette.string, to: storage, in: fullRange)
-            apply(#"/\*[\s\S]*?\*/"#, color: palette.comment, to: storage, in: fullRange)
-        case .markdown:
-            apply(#"(?m)^#{1,6}\s.*$"#, color: palette.keyword, to: storage, in: fullRange)
-            apply(#"`{1,3}[^`]+`{1,3}"#, color: palette.string, to: storage, in: fullRange)
-            apply(#"\*\*[^*]+\*\*|__[^_]+__"#, color: palette.type, to: storage, in: fullRange)
-            apply(#"(?m)^>\s.*$"#, color: palette.comment, to: storage, in: fullRange)
-        case .json, .jsonc:
-            apply(#""(?:\\.|[^"\\])*""#, color: palette.string, to: storage, in: fullRange)
-            // Re-apply keys after strings so keys retain their distinct color.
-            apply(#""(?:\\.|[^"\\])*"(?=\s*:)"#, color: palette.tag, to: storage, in: fullRange)
-            // JSON literals are semantically distinct from strings and
-            // numbers; keep them visually distinct in large payloads too.
-            apply(#"\b(?:true|false|null)\b"#, color: palette.keyword, to: storage, in: fullRange)
-            apply(#"//.*?$|/\*[\s\S]*?\*/"#, color: palette.comment, to: storage, in: fullRange, options: .anchorsMatchLines)
-        case .toml:
-            apply(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, color: palette.string, to: storage, in: fullRange)
-            apply(#"(?m)#.*$"#, color: palette.comment, to: storage, in: fullRange)
-        case .python, .shell, .yaml:
-            apply(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, color: palette.string, to: storage, in: fullRange)
-            apply(#"(?m)#.*$"#, color: palette.comment, to: storage, in: fullRange)
-        case .plainText:
-            // Even ordinary text often contains configuration snippets and
-            // comment markers. Keep these visually distinct without treating
-            // the document as a programming language.
-            apply(#"(?m)#.*$"#, color: palette.comment, to: storage, in: fullRange)
-            apply(#"//.*?$|/\*[\s\S]*?\*/"#, color: palette.comment, to: storage, in: fullRange, options: .anchorsMatchLines)
-        default:
-            apply(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, color: palette.string, to: storage, in: fullRange)
-            apply(#"//.*?$|/\*[\s\S]*?\*/"#, color: palette.comment, to: storage, in: fullRange, options: .anchorsMatchLines)
-        }
+        return nil
     }
 
-    private static func apply(
-        _ pattern: String,
-        color: UIColor,
-        to storage: NSTextStorage,
-        in range: NSRange,
-        options: NSRegularExpression.Options = []
-    ) {
-        guard let expression = try? NSRegularExpression(pattern: pattern, options: options) else { return }
-        expression.enumerateMatches(in: storage.string, range: range) { result, _, _ in
-            guard let result else { return }
-            storage.addAttribute(.foregroundColor, value: color, range: result.range)
+    private static func localBackwardBracketMatch(
+        in text: NSString,
+        from start: Int,
+        open: unichar,
+        close: unichar,
+        maxScan: Int
+    ) -> Int? {
+        let lowerBound = max(0, start - maxScan)
+        var depth = 0
+        var inString = false
+        let chunk = 4_096
+        var buffer = [unichar](repeating: 0, count: chunk)
+        var end = start + 1
+        while end > lowerBound {
+            let count = min(chunk, end - lowerBound)
+            let chunkStart = end - count
+            text.getCharacters(&buffer, range: NSRange(location: chunkStart, length: count))
+            var i = count - 1
+            while i >= 0 {
+                let ch = buffer[i]
+                if ch == 34 {
+                    let absPos = chunkStart + i
+                    var backslashes = 0
+                    var probe = absPos - 1
+                    while probe >= lowerBound, text.character(at: probe) == 92 {
+                        backslashes += 1
+                        probe -= 1
+                    }
+                    if backslashes % 2 == 0 { inString.toggle() }
+                } else if !inString {
+                    if ch == close {
+                        depth += 1
+                    } else if ch == open {
+                        depth -= 1
+                        if depth == 0 { return chunkStart + i }
+                    }
+                }
+                i -= 1
+            }
+            end = chunkStart
         }
+        return nil
     }
 }

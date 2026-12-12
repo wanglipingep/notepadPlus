@@ -180,10 +180,15 @@ private struct EditorPane: View {
 
             if document.fileAccessError != nil {
                 FileAccessRecoveryView(document: document, workspace: workspace)
+            } else if document.isLoadingFromDisk {
+                ProgressView(workspace.preferences.tr("正在载入 \(document.title)…", "Loading \(document.title)…"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
             CodeEditorView(
                 text: $document.content,
                 contentRevision: document.contentRevision,
+                contentSourceToken: document.lastEditorSourceToken,
+                onEditorTextCommit: { document.applyEditorEdit($0, sourceToken: $1) },
                 selection: $document.selection,
                 documentID: document.id,
                 scrollOffset: workspace.scrollOffset(for: document),
@@ -197,8 +202,8 @@ private struct EditorPane: View {
                         "JSON processing failed: \(message)"
                     )
                 },
-                markdownScrollPosition: document.markdownScrollPosition,
-                onMarkdownScroll: (document.language == .markdown || workspace.isMarkdownPreviewPresented) ? { position in
+                markdownScrollPosition: workspace.isMarkdownPreviewPresented ? document.markdownScrollPosition : nil,
+                onMarkdownScroll: workspace.isMarkdownPreviewPresented ? { position in
                     document.markdownScrollPosition = position
                     NotificationCenter.default.post(name: .markdownEditorDidScroll,
                         object: MarkdownScrollRequest(documentID: document.id, position: position))
@@ -206,7 +211,6 @@ private struct EditorPane: View {
                 isMarkdownPreviewPresented: workspace.isMarkdownPreviewPresented,
                 onJSONNotice: { workspace.showNotice($0) }
             )
-            .id(document.id)
             .ignoresSafeArea(.keyboard, edges: .bottom)
             }
         }
@@ -245,10 +249,15 @@ private struct SecondaryEditorPane: View {
 
             if document.fileAccessError != nil {
                 FileAccessRecoveryView(document: document, workspace: workspace)
+            } else if document.isLoadingFromDisk {
+                ProgressView(workspace.preferences.tr("正在载入 \(document.title)…", "Loading \(document.title)…"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
             CodeEditorView(
                 text: $document.content,
                 contentRevision: document.contentRevision,
+                contentSourceToken: document.lastEditorSourceToken,
+                onEditorTextCommit: { document.applyEditorEdit($0, sourceToken: $1) },
                 selection: $document.selection,
                 documentID: document.id,
                 scrollOffset: workspace.scrollOffset(for: document),
@@ -264,7 +273,6 @@ private struct SecondaryEditorPane: View {
                 },
                 onJSONNotice: { workspace.showNotice($0) }
             )
-            .id(document.id)
             }
         }
     }
@@ -480,6 +488,10 @@ private struct WorkspaceSearchPanel: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
+                if workspace.isSearchingWorkspace {
+                    ProgressView()
+                        .controlSize(.small)
+                }
             }
             .padding(8)
 
@@ -627,9 +639,7 @@ private struct BookmarkPanel: View {
     }
 
     private func lineSnippet(_ line: Int) -> String {
-        let lines = document.content.components(separatedBy: "\n")
-        guard lines.indices.contains(line - 1) else { return "" }
-        return lines[line - 1].trimmingCharacters(in: .whitespaces)
+        document.lineSnippet(atLine: line)
     }
 }
 
@@ -721,6 +731,7 @@ private struct JSONTreePanel: View {
     @ObservedObject var workspace: WorkspaceStore
     @State private var root: JSONTreeNode?
     @State private var issue = ""
+    @State private var parseTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -728,12 +739,37 @@ private struct JSONTreePanel: View {
                 List { JSONTreeRow(node: root, document: document) }.listStyle(.sidebar)
             } else { ContentUnavailableView("无法生成 JSON 树", systemImage: "list.bullet.indent", description: Text(issue.isEmpty ? "仅对 JSON 文件启用" : issue)) }
         }
-        .onAppear { reload() }
-        .onChange(of: document.contentRevision) { _, _ in reload() }
+        .onAppear { scheduleReload(immediate: true) }
+        .onChange(of: document.contentRevision) { _, _ in scheduleReload(immediate: false) }
+        .onDisappear { parseTask?.cancel() }
     }
-    private func reload() {
-        guard let data = document.content.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { root = nil; issue = "JSON 格式错误，请先修复"; return }
-        root = JSONTreeNode.make(key: "$", any: object); issue = ""
+    private func scheduleReload(immediate: Bool) {
+        parseTask?.cancel()
+        let source = document.content
+        let revision = document.contentRevision
+        parseTask = Task(priority: .userInitiated) {
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(220))
+            }
+            guard !Task.isCancelled else { return }
+            let parsed: JSONTreeNode? = await Task.detached(priority: .userInitiated) {
+                guard let data = source.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+                else { return nil }
+                return JSONTreeNode.make(key: "$", any: object)
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard document.contentRevision == revision else { return }
+                if let parsed {
+                    root = parsed
+                    issue = ""
+                } else {
+                    root = nil
+                    issue = "JSON 格式错误，请先修复"
+                }
+            }
+        }
     }
 }
 
@@ -977,7 +1013,7 @@ private struct MarkdownPreview: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
-        let cacheKey = "\(preferences.appearance.rawValue)|\(preferences.markdownPreviewStyle.rawValue)|\(document.content)"
+        let cacheKey = "\(document.id.uuidString)|\(document.contentRevision)|\(preferences.appearance.rawValue)|\(preferences.markdownPreviewStyle.rawValue)"
         guard cacheKey != coordinator.lastCacheKey else { return }
         coordinator.lastCacheKey = cacheKey
         coordinator.renderWorkItem?.cancel()
@@ -1100,7 +1136,8 @@ struct DocumentTabStrip: View {
                                 .first(where: { $0.id == document.groupID })?
                                 .color.color ?? .gray
                             DocumentTabButton(
-                                document: document,
+                                documentID: document.id,
+                                chrome: document.chrome,
                                 preferences: workspace.preferences,
                                 accent: groupColor,
                                 isActive: workspace.activeDocumentID == document.id,
@@ -1176,7 +1213,8 @@ struct DocumentTabStrip: View {
 }
 
 private struct DocumentTabButton: View {
-    @ObservedObject var document: EditorDocument
+    let documentID: UUID
+    @ObservedObject var chrome: EditorDocument.ChromeState
     @ObservedObject var preferences: EditorPreferences
     /// The document inherits its group's colour so the relationship remains
     /// visible in the tab strip as well as in the sidebar.
@@ -1199,16 +1237,16 @@ private struct DocumentTabButton: View {
                 Image(systemName: iconName)
                     .font(.caption)
                     .foregroundStyle(isActive ? accent : accent.opacity(0.78))
-                if document.isPinned {
+                if chrome.isPinned {
                     Image(systemName: "pin.fill")
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
-                Text(document.title)
+                Text(chrome.title)
                     .font(.system(size: preferences.tabFontSize, weight: isActive ? .semibold : .regular))
                     .foregroundStyle(isActive ? accent : .primary)
                     .lineLimit(1)
-                if document.isDirty {
+                if chrome.isDirty {
                     Circle()
                         .fill(Color.green)
                         .frame(width: 6, height: 6)
@@ -1223,8 +1261,8 @@ private struct DocumentTabButton: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .accessibilityLabel(preferences.tr("关闭 \(document.title)", "Close \(document.title)"))
-                .help(preferences.tr("关闭 \(document.title)", "Close \(document.title)"))
+                .accessibilityLabel(preferences.tr("关闭 \(chrome.title)", "Close \(chrome.title)"))
+                .help(preferences.tr("关闭 \(chrome.title)", "Close \(chrome.title)"))
             }
             .padding(.leading, 10)
             .padding(.trailing, 4)
@@ -1240,15 +1278,15 @@ private struct DocumentTabButton: View {
         .buttonStyle(.plain)
         .onDrag {
             onDragStart()
-            return NSItemProvider(object: NSString(string: document.id.uuidString))
+            return NSItemProvider(object: NSString(string: documentID.uuidString))
         }
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .contextMenu {
-            Button(document.isPinned
+            Button(chrome.isPinned
                    ? preferences.tr("取消固定", "Unpin")
                    : preferences.tr("固定标签页", "Pin Tab"), action: onTogglePin)
             Button(preferences.tr("关闭其他未修改标签页", "Close Other Unchanged Tabs"), action: onCloseOthers)
-            if document.fileURL != nil {
+            if chrome.fileURL != nil {
                 #if targetEnvironment(macCatalyst)
                 Button {
                     onRevealInFinder()
@@ -1268,7 +1306,7 @@ private struct DocumentTabButton: View {
     }
 
     private var iconName: String {
-        switch document.language {
+        switch chrome.language {
         case .markdown: "text.document"
         case .json, .yaml, .xml: "curlybraces"
         case .html, .css: "chevron.left.forwardslash.chevron.right"

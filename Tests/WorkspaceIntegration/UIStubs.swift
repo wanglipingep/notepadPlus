@@ -15,6 +15,12 @@ extension Notification.Name {
     static let workspaceWillActivateDocument = Self("qa.workspaceWillActivateDocument")
     static let editorSearchRevealSelection = Self("qa.editorSearchRevealSelection")
     static let editorSearchHighlightsChanged = Self("qa.editorSearchHighlightsChanged")
+    static let editorExternalContentReloaded = Self("qa.editorExternalContentReloaded")
+}
+@MainActor
+final class ForegroundTimer {
+    init(interval: TimeInterval, handler: @escaping () -> Void) {}
+    func invalidate() {}
 }
 struct SearchSelectionRequest { let documentID: UUID; let selection: NSRange }
 struct SearchHighlightRequest { let documentID: UUID; let ranges: [NSRange] }

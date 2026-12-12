@@ -77,7 +77,7 @@ struct JSONValidationIssue: Identifiable {
     let column: Int
 }
 
-struct JSONTreeNode: Identifiable {
+struct JSONTreeNode: Identifiable, Sendable {
     let id = UUID()
     let key: String
     let value: String

@@ -281,8 +281,27 @@ enum MarkdownHTMLRenderer {
         """
     }
 
+    private static let hrRegex = try! NSRegularExpression(pattern: #"^([-*_])(?:\s*\1){2,}$"#)
+    private static let unorderedListRegex = try! NSRegularExpression(pattern: #"^[-+*]\s+"#)
+    private static let orderedListRegex = try! NSRegularExpression(pattern: #"^\d+[.)]\s+"#)
+    private static let tableSeparatorRegex = try! NSRegularExpression(pattern: #"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$"#)
+    private static let codeSpanRegex = try! NSRegularExpression(pattern: #"`([^`]+)`"#)
+    private static let imageRegex = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^\s)]+)(?:\s+&quot;[^&]*&quot;)?\)"#)
+    private static let linkRegex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^\s)]+)(?:\s+&quot;[^&]*&quot;)?\)"#)
+    private static let boldRegex = try! NSRegularExpression(pattern: #"\*\*([^*]+)\*\*|__([^_]+)__"#)
+    private static let strikeRegex = try! NSRegularExpression(pattern: #"~~([^~]+)~~"#)
+    private static let italicRegex = try! NSRegularExpression(pattern: #"(?<!\*)\*([^*]+)\*(?!\*)|(?<!_)_([^_]+)_(?!_)"#)
+
+    private static func matchesFull(_ regex: NSRegularExpression, in string: String) -> Bool {
+        let range = NSRange(location: 0, length: (string as NSString).length)
+        return regex.firstMatch(in: string, range: range) != nil
+    }
+
     private static func body(_ markdown: String) -> String {
-        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let normalized = markdown.utf8.contains(0x0D)
+            ? markdown.replacingOccurrences(of: "\r\n", with: "\n")
+            : markdown
+        let lines = normalized.components(separatedBy: "\n")
         var output: [String] = []
         var paragraph: [String] = []
         var paragraphStart = 0
@@ -341,7 +360,8 @@ enum MarkdownHTMLRenderer {
                 output.append("<h\(heading.level) \(sourceAttributes(index, index))>\(inline(heading.text))</h\(heading.level)>")
                 index += 1; continue
             }
-            if trimmed.range(of: #"^([-*_])(?:\s*\1){2,}$"#, options: .regularExpression) != nil {
+            if (trimmed.first == "-" || trimmed.first == "*" || trimmed.first == "_"),
+               matchesFull(hrRegex, in: trimmed) {
                 flushParagraph(); closeList(); output.append("<hr \(sourceAttributes(index, index))>"); index += 1; continue
             }
             if trimmed.hasPrefix(">") {
@@ -390,14 +410,20 @@ enum MarkdownHTMLRenderer {
 
     private static func listItem(_ line: String) -> (kind: String, text: String, checked: Bool?)? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.range(of: #"^[-+*]\s+"#, options: .regularExpression) != nil {
-            var text = trimmed.replacingOccurrences(of: #"^[-+*]\s+"#, with: "", options: .regularExpression)
-            if text.hasPrefix("[ ] ") { text.removeFirst(4); return ("ul", text, false) }
-            if text.lowercased().hasPrefix("[x] ") { text.removeFirst(4); return ("ul", text, true) }
-            return ("ul", text, nil)
-        }
-        if trimmed.range(of: #"^\d+[.)]\s+"#, options: .regularExpression) != nil {
-            return ("ol", trimmed.replacingOccurrences(of: #"^\d+[.)]\s+"#, with: "", options: .regularExpression), nil)
+        guard let first = trimmed.first else { return nil }
+        let nsTrimmed = trimmed as NSString
+        let fullRange = NSRange(location: 0, length: nsTrimmed.length)
+        if first == "-" || first == "+" || first == "*" {
+            if let match = unorderedListRegex.firstMatch(in: trimmed, range: fullRange) {
+                var text = nsTrimmed.substring(from: NSMaxRange(match.range))
+                if text.hasPrefix("[ ] ") { text.removeFirst(4); return ("ul", text, false) }
+                if text.lowercased().hasPrefix("[x] ") { text.removeFirst(4); return ("ul", text, true) }
+                return ("ul", text, nil)
+            }
+        } else if first.isASCII && first.isNumber {
+            if let match = orderedListRegex.firstMatch(in: trimmed, range: fullRange) {
+                return ("ol", nsTrimmed.substring(from: NSMaxRange(match.range)), nil)
+            }
         }
         return nil
     }
@@ -405,7 +431,8 @@ enum MarkdownHTMLRenderer {
     private static func isTableHeader(at index: Int, lines: [String]) -> Bool {
         guard index + 1 < lines.count, lines[index].contains("|") else { return false }
         let separator = lines[index + 1].trimmingCharacters(in: .whitespaces)
-        return separator.range(of: #"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$"#, options: .regularExpression) != nil
+        guard separator.contains("-") else { return false }
+        return matchesFull(tableSeparatorRegex, in: separator)
     }
 
     private static func tableCells(_ line: String) -> [String] {
@@ -424,42 +451,71 @@ enum MarkdownHTMLRenderer {
     private static func inline(_ raw: String) -> String {
         var codeTokens: [String] = []
         var value = escape(raw)
-        value = replacing(#"`([^`]+)`"#, in: value) { match in
-            codeTokens.append("<code>\(match[1])</code>")
-            return "@@NPPCODE\(codeTokens.count - 1)@@"
+        if value.utf8.contains(0x60) { // `
+            value = replacing(codeSpanRegex, in: value) { match in
+                codeTokens.append("<code>\(match[1])</code>")
+                return "@@NPPCODE\(codeTokens.count - 1)@@"
+            }
         }
-        value = replacing(#"!\[([^\]]*)\]\(([^\s)]+)(?:\s+&quot;[^&]*&quot;)?\)"#, in: value) {
-            "<img src=\"\($0[2])\" alt=\"\($0[1])\">"
+        if value.utf8.contains(0x21) && value.utf8.contains(0x5B) { // ! and [
+            value = replacing(imageRegex, in: value) {
+                "<img src=\"\($0[2])\" alt=\"\($0[1])\">"
+            }
         }
-        value = replacing(#"\[([^\]]+)\]\(([^\s)]+)(?:\s+&quot;[^&]*&quot;)?\)"#, in: value) {
-            "<a href=\"\($0[2])\">\($0[1])</a>"
+        if value.utf8.contains(0x5B) { // [
+            value = replacing(linkRegex, in: value) {
+                "<a href=\"\($0[2])\">\($0[1])</a>"
+            }
         }
-        value = replacing(#"\*\*([^*]+)\*\*|__([^_]+)__"#, in: value) { "<strong>\($0[1].isEmpty ? $0[2] : $0[1])</strong>" }
-        value = replacing(#"~~([^~]+)~~"#, in: value) { "<del>\($0[1])</del>" }
-        value = replacing(#"(?<!\*)\*([^*]+)\*(?!\*)|(?<!_)_([^_]+)_(?!_)"#, in: value) { "<em>\($0[1].isEmpty ? $0[2] : $0[1])</em>" }
+        if value.utf8.contains(0x2A) || value.utf8.contains(0x5F) { // * or _
+            value = replacing(boldRegex, in: value) { "<strong>\($0[1].isEmpty ? $0[2] : $0[1])</strong>" }
+        }
+        if value.utf8.contains(0x7E) { // ~
+            value = replacing(strikeRegex, in: value) { "<del>\($0[1])</del>" }
+        }
+        if value.utf8.contains(0x2A) || value.utf8.contains(0x5F) { // * or _
+            value = replacing(italicRegex, in: value) { "<em>\($0[1].isEmpty ? $0[2] : $0[1])</em>" }
+        }
         for (index, token) in codeTokens.enumerated() {
             value = value.replacingOccurrences(of: "@@NPPCODE\(index)@@", with: token)
         }
         return value
     }
 
-    private static func replacing(_ pattern: String, in input: String, transform: ([String]) -> String) -> String {
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return input }
+    private static func replacing(_ expression: NSRegularExpression, in input: String, transform: ([String]) -> String) -> String {
         let source = input as NSString
         let matches = expression.matches(in: input, range: NSRange(location: 0, length: source.length))
-        let result = NSMutableString(string: input)
-        for match in matches.reversed() {
+        guard !matches.isEmpty else { return input }
+        var chunks: [String] = []
+        chunks.reserveCapacity(matches.count * 2 + 1)
+        var cursor = 0
+        for match in matches {
+            if match.range.location > cursor {
+                chunks.append(source.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+            }
             let groups = (0..<match.numberOfRanges).map { index -> String in
                 let range = match.range(at: index)
                 return range.location == NSNotFound ? "" : source.substring(with: range)
             }
-            result.replaceCharacters(in: match.range, with: transform(groups))
+            chunks.append(transform(groups))
+            cursor = NSMaxRange(match.range)
         }
-        return result as String
+        if cursor < source.length {
+            chunks.append(source.substring(with: NSRange(location: cursor, length: source.length - cursor)))
+        }
+        return chunks.joined()
     }
 
     private static func escape(_ value: String) -> String {
-        value.replacingOccurrences(of: "&", with: "&amp;")
+        var needsEscape = false
+        for byte in value.utf8 {
+            if byte == 0x26 || byte == 0x3C || byte == 0x3E || byte == 0x22 || byte == 0x27 {
+                needsEscape = true
+                break
+            }
+        }
+        guard needsEscape else { return value }
+        return value.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
@@ -473,40 +529,47 @@ enum MarkdownPreviewBridge {
     static let script = #"""
     (() => {
       let applying = false, scheduled = false, generation = 0;
-      const blocks = () => [...document.querySelectorAll('[data-source-line]')];
+      let cachedBlocks = null;
+      const blocks = () => {
+        if (!cachedBlocks) cachedBlocks = [...document.querySelectorAll('[data-source-line]')];
+        return cachedBlocks;
+      };
       const top = element => element.getBoundingClientRect().top + window.scrollY;
       const extent = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
       function position() {
         const y = window.scrollY, nodes = blocks();
-        let node = nodes[0];
-        for (const candidate of nodes) {
-          if (top(candidate) <= y + 1) node = candidate; else break;
+        if (!nodes.length) return {line: 1, progress: 0};
+        let lo = 0, hi = nodes.length - 1, idx = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (top(nodes[mid]) <= y + 1) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
         }
-        if (!node) return {line: 1, progress: 0};
+        const node = nodes[idx];
         const start = Number(node.dataset.sourceLine), end = Number(node.dataset.sourceEnd);
         const fraction = Math.max(0, Math.min(1, (y - top(node)) / Math.max(1, node.getBoundingClientRect().height)));
         return {line: start + fraction * (end - start + 1), progress: extent() ? y / extent() : 0};
       }
       function scrollToPosition(line, progress) {
         const nodes = blocks();
-        let node = nodes[0];
-        for (const candidate of nodes) {
-          if (Number(candidate.dataset.sourceLine) <= line) node = candidate; else break;
+        let node = null;
+        if (nodes.length) {
+          let lo = 0, hi = nodes.length - 1, idx = 0;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (Number(nodes[mid].dataset.sourceLine) <= line) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+          }
+          node = nodes[idx];
         }
         let y = 0;
         if (node) {
           const start = Number(node.dataset.sourceLine), end = Number(node.dataset.sourceEnd);
           y = top(node) + Math.max(0, Math.min(1, (line - start) / (end - start + 1))) * node.getBoundingClientRect().height;
         } else if (extent() > 0 && Number.isFinite(progress)) {
-          // Progress is only a fallback when source-line anchors are missing.
-          // Never snap to 0 / end from progress during scrollbar drags — that
-          // yank is what made large-document preview scrolling unusable.
           y = Math.max(0, Math.min(1, progress)) * extent();
         }
         applying = true;
         const token = ++generation;
         window.scrollTo(0, Math.max(0, Math.min(extent(), y)));
-        // Hold longer so editor→preview echo cannot fight an in-progress drag.
         clearTimeout(window.__notepadMarkdownRelease);
         window.__notepadMarkdownRelease = setTimeout(() => {
           if (token === generation) applying = false;
@@ -519,6 +582,7 @@ enum MarkdownPreviewBridge {
           const parsed = new DOMParser().parseFromString(html, 'text/html');
           document.documentElement.className = parsed.documentElement.className;
           document.querySelector('main').innerHTML = parsed.querySelector('main').innerHTML;
+          cachedBlocks = null;
           scrollToPosition(line, progress);
         }
       };

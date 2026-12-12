@@ -55,78 +55,166 @@ enum LineEnding: String, CaseIterable, Codable, Identifiable {
     }
 
     static func detect(in text: String) -> LineEnding {
-        if text.contains("\r\n") { return .crlf }
-        if text.contains("\r") { return .cr }
-        return .lf
+        var copy = text
+        copy.makeContiguousUTF8()
+        var detected: LineEnding = .lf
+        copy.utf8.withContiguousStorageIfAvailable { bytes in
+            let count = bytes.count
+            var i = 0
+            while i < count {
+                if bytes[i] == 0x0D {
+                    if i + 1 < count, bytes[i + 1] == 0x0A {
+                        detected = .crlf
+                        return
+                    }
+                    detected = .cr
+                }
+                i += 1
+            }
+        }
+        return detected
     }
 }
 
 final class EditorDocument: ObservableObject, Identifiable {
-    let id: UUID
+    /// Low-frequency metadata observed by tabs and sidebar rows so typing and
+    /// selection changes never trigger tab-strip or sidebar re-renders.
+    final class ChromeState: ObservableObject {
+        @Published var title: String
+        @Published var isDirty: Bool
+        @Published var isPinned: Bool
+        @Published var language: SyntaxLanguage
+        @Published var fileURL: URL?
+        @Published var fileAccessError: String?
+        @Published var groupID: UUID?
+        @Published var isOpenInTabs: Bool
 
-    @Published var title: String
+        init(
+            title: String,
+            isDirty: Bool,
+            isPinned: Bool,
+            language: SyntaxLanguage,
+            fileURL: URL?,
+            fileAccessError: String?,
+            groupID: UUID?,
+            isOpenInTabs: Bool
+        ) {
+            self.title = title
+            self.isDirty = isDirty
+            self.isPinned = isPinned
+            self.language = language
+            self.fileURL = fileURL
+            self.fileAccessError = fileAccessError
+            self.groupID = groupID
+            self.isOpenInTabs = isOpenInTabs
+        }
+    }
+
+    let id: UUID
+    let chrome: ChromeState
+
+    @Published var title: String {
+        didSet { if chrome.title != title { chrome.title = title } }
+    }
     @Published var content: String {
         didSet {
             contentRevision &+= 1
-            cachedLineStartsRevision = nil
-            cachedLineStarts.removeAll(keepingCapacity: true)
-            cachedLineStarts.append(0)
+            if !isApplyingEditorEdit {
+                lastEditorSourceToken = 0
+            }
+            cachedLineIndexRevision = nil
+            cachedLineIndex = nil
             guard !isApplyingExternalChange, fileAccessError == nil else { return }
-            isDirty = true
+            if !isDirty { isDirty = true }
         }
     }
     /// Monotonic content generation used by the UIKit editor bridge. It lets
     /// selection-only SwiftUI updates skip an O(n) whole-document comparison.
     private(set) var contentRevision: UInt = 0
-    @Published var fileURL: URL?
+    /// Non-zero when the latest content update came directly from the live
+    /// UIKit editor; lets `updateUIView` skip O(n) whole-text equality checks.
+    private(set) var lastEditorSourceToken: UInt = 0
+    private var isApplyingEditorEdit = false
+    /// True when a large inactive file deferred disk reading until first view.
+    var needsDeferredDiskLoad = false
+    @Published var isLoadingFromDisk = false
+
+    @Published var fileURL: URL? {
+        didSet { if chrome.fileURL != fileURL { chrome.fileURL = fileURL } }
+    }
     /// Keep inaccessible files in their original tabs/groups without treating
     /// an unloaded buffer as an empty, writable document.
-    @Published var fileAccessError: String?
+    @Published var fileAccessError: String? {
+        didSet { if chrome.fileAccessError != fileAccessError { chrome.fileAccessError = fileAccessError } }
+    }
     var securityScopedBookmark: Data?
-    @Published var isDirty: Bool
+    @Published var isDirty: Bool {
+        didSet { if chrome.isDirty != isDirty { chrome.isDirty = isDirty } }
+    }
     @Published var selection: NSRange
     // Kept with the document itself so tab switches can read the latest
     // viewport even when the workspace does not publish every scroll event.
     var scrollOffset: CGPoint = .zero
     var markdownScrollPosition: MarkdownScrollPosition?
     @Published var bookmarks: Set<Int>
-    @Published var groupID: UUID?
-    @Published var isPinned: Bool
+    @Published var groupID: UUID? {
+        didSet { if chrome.groupID != groupID { chrome.groupID = groupID } }
+    }
+    @Published var isPinned: Bool {
+        didSet { if chrome.isPinned != isPinned { chrome.isPinned = isPinned } }
+    }
     /// When false the document stays in 文档导航 but is hidden from the tab strip.
-    @Published var isOpenInTabs: Bool
-    @Published var language: SyntaxLanguage
+    @Published var isOpenInTabs: Bool {
+        didSet { if chrome.isOpenInTabs != isOpenInTabs { chrome.isOpenInTabs = isOpenInTabs } }
+    }
+    @Published var language: SyntaxLanguage {
+        didSet { if chrome.language != language { chrome.language = language } }
+    }
     @Published var encoding: DocumentEncoding {
         didSet {
             guard !isApplyingExternalChange, fileAccessError == nil else { return }
-            isDirty = true
+            if !isDirty { isDirty = true }
         }
     }
     @Published var lineEnding: LineEnding {
         didSet {
             guard !isApplyingExternalChange, fileAccessError == nil else { return }
-            isDirty = true
+            if !isDirty { isDirty = true }
         }
     }
 
-    // Status-bar and document-info views are recomputed whenever selection
-    // changes.  Recounting a multi-megabyte buffer for every Command-A/caret
-    // update is surprisingly expensive (SwiftUI reevaluates those views even
-    // though the content did not change).  Keep the derived values keyed by
-    // the content revision; this mirrors the line-count cache used by native
-    // editors and makes selection-only updates O(1).
-    // The status bar reads only the line count, on every keystroke. Word and
-    // character counts walk grapheme clusters and are needed only by the
-    // statistics panel, so each value is cached and computed on demand.
-    private var cachedLineCountRevision: UInt?
-    private var cachedLineCount = 1
+    // Derived text metrics are keyed by `contentRevision` and share a single
+    // UTF-8 line-start index so line count, status bar line/column, Go To Line
+    // and bookmark snippets never scan the document more than once per edit.
+    private var cachedLineIndexRevision: UInt?
+    private var cachedLineIndex: LineStartIndex?
     private var cachedDetailStatisticsRevision: UInt?
     private var cachedWordCount = 0
     private var cachedCharacterCount = 0
     private var cachedByteCount = 0
-    private var cachedLineStartsRevision: UInt?
-    private var cachedLineStarts: [Int] = [0]
 
     private var isApplyingExternalChange = false
+
+    func applyEditorEdit(_ newContent: String, sourceToken: UInt) {
+        isApplyingEditorEdit = true
+        lastEditorSourceToken = sourceToken
+        content = newContent
+        isApplyingEditorEdit = false
+    }
+
+    private func ensureLineIndex() -> LineStartIndex {
+        if cachedLineIndexRevision == contentRevision, let cachedLineIndex {
+            return cachedLineIndex
+        }
+        let built = LineStartIndex(text: content)
+        cachedLineIndex = built
+        cachedLineIndexRevision = contentRevision
+        return built
+    }
+
+    var utf16Length: Int {
+        ensureLineIndex().utf16Length
+    }
 
     private func refreshDetailStatisticsIfNeeded() {
         guard cachedDetailStatisticsRevision != contentRevision else { return }
@@ -137,11 +225,7 @@ final class EditorDocument: ObservableObject, Identifiable {
     }
 
     var lineCount: Int {
-        if cachedLineCountRevision != contentRevision {
-            cachedLineCount = TextStatistics.lineCount(in: content)
-            cachedLineCountRevision = contentRevision
-        }
-        return cachedLineCount
+        ensureLineIndex().lineCount
     }
 
     var wordCount: Int {
@@ -159,37 +243,21 @@ final class EditorDocument: ObservableObject, Identifiable {
         return cachedByteCount
     }
 
-    private func refreshLineStartsIfNeeded() {
-        guard cachedLineStartsRevision != contentRevision else { return }
-        // Walk the native UTF-8 storage and track UTF-16 offsets by hand;
-        // iterating the UTF-16 view transcodes every scalar.
-        var starts = [0]
-        starts.reserveCapacity(max(1, content.utf8.count / 40))
-        var utf16Offset = 0
-        for byte in content.utf8 {
-            if byte == 0x0A { starts.append(utf16Offset + 1) }
-            if byte & 0xC0 != 0x80 { utf16Offset += byte >= 0xF0 ? 2 : 1 }
-        }
-        cachedLineStarts = starts
-        cachedUTF16Length = utf16Offset
-        cachedLineStartsRevision = contentRevision
+    func lineAndColumn(atUTF16Location location: Int) -> (line: Int, column: Int) {
+        ensureLineIndex().lineAndColumn(atUTF16Location: location)
     }
 
-    private var cachedUTF16Length = 0
-
-    func lineAndColumn(atUTF16Location location: Int) -> (line: Int, column: Int) {
-        refreshLineStartsIfNeeded()
-        let length = cachedUTF16Length
-        let safeLocation = min(max(location, 0), length)
-        var low = 0
-        var high = cachedLineStarts.count
-        while low < high {
-            let middle = low + (high - low) / 2
-            if cachedLineStarts[middle] <= safeLocation { low = middle + 1 }
-            else { high = middle }
-        }
-        let lineIndex = max(0, low - 1)
-        return (lineIndex + 1, safeLocation - cachedLineStarts[lineIndex] + 1)
+    /// O(1) line text lookup for BookmarkPanel and navigation previews without
+    /// splitting the entire document into an array of lines.
+    func lineSnippet(atLine oneBasedLine: Int, maxUTF16Length: Int = 240) -> String {
+        let index = ensureLineIndex()
+        let zeroBased = oneBasedLine - 1
+        guard zeroBased >= 0, zeroBased < index.starts.count else { return "" }
+        let range = index.fullLineRange(atZeroBasedLine: zeroBased)
+        guard range.length > 0 else { return "" }
+        let nsText = content as NSString
+        let clipped = NSRange(location: range.location, length: min(range.length, maxUTF16Length))
+        return nsText.substring(with: clipped).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     init(
@@ -207,7 +275,18 @@ final class EditorDocument: ObservableObject, Identifiable {
         encoding: DocumentEncoding = .utf8,
         lineEnding: LineEnding = .lf
     ) {
+        let resolvedLanguage = language ?? SyntaxLanguage.detect(filename: title)
         self.id = id
+        self.chrome = ChromeState(
+            title: title,
+            isDirty: isDirty,
+            isPinned: isPinned,
+            language: resolvedLanguage,
+            fileURL: fileURL,
+            fileAccessError: nil,
+            groupID: groupID,
+            isOpenInTabs: isOpenInTabs
+        )
         self.title = title
         self.content = content
         self.fileURL = fileURL
@@ -217,7 +296,7 @@ final class EditorDocument: ObservableObject, Identifiable {
         self.groupID = groupID
         self.isPinned = isPinned
         self.isOpenInTabs = isOpenInTabs
-        self.language = language ?? SyntaxLanguage.detect(filename: title)
+        self.language = resolvedLanguage
         self.encoding = encoding
         self.lineEnding = lineEnding
     }
@@ -229,6 +308,9 @@ final class EditorDocument: ObservableObject, Identifiable {
 
     func updateFromDisk(_ newContent: String) {
         isApplyingExternalChange = true
+        lastEditorSourceToken = 0
+        needsDeferredDiskLoad = false
+        isLoadingFromDisk = false
         // Always bump the revision, even when the decoded string equals the
         // in-memory buffer. External reloads must force the UIKit bridge to
         // re-read the binding; skipping that left the old TextView text on
@@ -278,16 +360,16 @@ final class EditorDocument: ObservableObject, Identifiable {
         // Reuse the revision-keyed line-start index instead of walking every
         // preceding line. This keeps Go To Line responsive in multi-megabyte
         // documents, including when the requested line is near EOF.
-        refreshLineStartsIfNeeded()
-        let target = max(1, min(requestedLine, cachedLineStarts.count))
-        let location = cachedLineStarts[target - 1]
+        let index = ensureLineIndex()
+        let target = max(1, min(requestedLine, index.starts.count))
+        let range = index.fullLineRange(atZeroBasedLine: target - 1)
         let nsText = content as NSString
-        let lineRange = nsText.lineRange(for: NSRange(location: min(location, nsText.length), length: 0))
-        let lineText = nsText.substring(with: lineRange)
-        selection = NSRange(
-            location: lineRange.location,
-            length: max(0, lineRange.length - (lineText.hasSuffix("\n") ? 1 : 0))
-        )
+        var length = range.length
+        while length > 0 {
+            let ch = nsText.character(at: range.location + length - 1)
+            if ch == 10 || ch == 13 { length -= 1 } else { break }
+        }
+        selection = NSRange(location: range.location, length: length)
     }
 
     func goToAdjacentBookmark(forward: Bool) {
@@ -326,7 +408,7 @@ extension EditorDocument {
                 // two complete replacement strings on that hot path; this is
                 // noticeable when opening multi-megabyte documents.
                 let normalized: String
-                if raw.contains("\r") {
+                if ending != .lf {
                     normalized = raw
                         .replacingOccurrences(of: "\r\n", with: "\n")
                         .replacingOccurrences(of: "\r", with: "\n")

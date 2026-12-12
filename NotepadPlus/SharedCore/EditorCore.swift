@@ -165,6 +165,55 @@ public enum SearchError: LocalizedError, Equatable {
 }
 
 public enum SearchEngine {
+    private final class RegexCache: @unchecked Sendable {
+        static let shared = RegexCache()
+        private let lock = NSLock()
+        private var cache: [String: NSRegularExpression] = [:]
+        private var order: [String] = []
+        private let limit = 64
+
+        func expression(pattern: String, options: NSRegularExpression.Options) throws -> NSRegularExpression {
+            let key = "\(options.rawValue)#\(pattern)"
+            lock.lock()
+            if let existing = cache[key] {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+
+            let compiled: NSRegularExpression
+            do {
+                compiled = try NSRegularExpression(pattern: pattern, options: options)
+            } catch {
+                throw SearchError.invalidRegularExpression(error.localizedDescription)
+            }
+
+            lock.lock()
+            if cache[key] == nil {
+                if order.count >= limit, let oldest = order.first {
+                    order.removeFirst()
+                    cache.removeValue(forKey: oldest)
+                }
+                cache[key] = compiled
+                order.append(key)
+            }
+            lock.unlock()
+            return compiled
+        }
+    }
+
+    private static func canUseLiteralFastPath(options: SearchOptions) -> Bool {
+        options.mode != .regularExpression && !options.wholeWord
+    }
+
+    private static func literalNeedle(query: String, options: SearchOptions) -> String {
+        options.mode == .extended ? decodeExtended(query) : query
+    }
+
+    private static func literalCompareOptions(options: SearchOptions) -> NSString.CompareOptions {
+        options.caseSensitive ? [.literal] : [.caseInsensitive]
+    }
+
     private static func expression(query: String, options: SearchOptions) throws -> NSRegularExpression {
         let literal = options.mode == .extended ? decodeExtended(query) : query
         var pattern = options.regularExpression ? query : NSRegularExpression.escapedPattern(for: literal)
@@ -179,11 +228,7 @@ public enum SearchEngine {
             flags.insert(.anchorsMatchLines)
             if options.dotMatchesNewline { flags.insert(.dotMatchesLineSeparators) }
         }
-        do {
-            return try NSRegularExpression(pattern: pattern, options: flags)
-        } catch {
-            throw SearchError.invalidRegularExpression(error.localizedDescription)
-        }
+        return try RegexCache.shared.expression(pattern: pattern, options: flags)
     }
 
     private static func boundedRange(_ range: NSRange?, length: Int) -> NSRange {
@@ -194,16 +239,50 @@ public enum SearchEngine {
         return NSRange(location: range.location, length: min(max(0, range.length), length - range.location))
     }
 
+    private static func isInvalidExplicitRange(_ range: NSRange?, length: Int) -> Bool {
+        guard let range else { return false }
+        return range.location == NSNotFound || range.location < 0 || range.location > length || range.length < 0
+    }
+
+    private static func literalMatches(
+        in source: NSString,
+        needle: String,
+        options: SearchOptions,
+        range searchRange: NSRange?
+    ) -> [NSRange] {
+        guard !needle.isEmpty else { return [] }
+        let totalLength = source.length
+        guard !isInvalidExplicitRange(searchRange, length: totalLength) else { return [] }
+        let bounds = boundedRange(searchRange, length: totalLength)
+        guard bounds.length > 0 else { return [] }
+        let compareOptions = literalCompareOptions(options: options)
+        let end = NSMaxRange(bounds)
+        var cursor = bounds.location
+        var found: [NSRange] = []
+        while cursor < end {
+            let hit = source.range(
+                of: needle,
+                options: compareOptions,
+                range: NSRange(location: cursor, length: end - cursor)
+            )
+            guard hit.location != NSNotFound else { break }
+            found.append(hit)
+            cursor = hit.length > 0 ? NSMaxRange(hit) : hit.location + 1
+        }
+        return found
+    }
+
     private static func results(
         _ expression: NSRegularExpression, in text: String, range: NSRange?
     ) -> [NSTextCheckingResult] {
-        if let range, (range.location == NSNotFound || range.location < 0 || range.location > (text as NSString).length || range.length < 0) {
+        let length = (text as NSString).length
+        if isInvalidExplicitRange(range, length: length) {
             return []
         }
         return expression.matches(
             in: text,
             options: [.withTransparentBounds, .withoutAnchoringBounds],
-            range: boundedRange(range, length: (text as NSString).length)
+            range: boundedRange(range, length: length)
         )
     }
 
@@ -214,6 +293,10 @@ public enum SearchEngine {
         in searchRange: NSRange? = nil
     ) throws -> [NSRange] {
         guard !query.isEmpty else { return [] }
+        if canUseLiteralFastPath(options: options) {
+            let needle = literalNeedle(query: query, options: options)
+            return literalMatches(in: text as NSString, needle: needle, options: options, range: searchRange)
+        }
         return results(try expression(query: query, options: options), in: text, range: searchRange).map(\.range)
     }
 
@@ -225,12 +308,59 @@ public enum SearchEngine {
         direction: SearchDirection = .forward,
         wrap: Bool = true
     ) throws -> NSRange? {
-        let all = try matches(in: text, query: query, options: options)
-        guard !all.isEmpty else { return nil }
+        guard !query.isEmpty else { return nil }
+        let source = text as NSString
+        let length = source.length
+        let clamped = min(max(location, 0), length)
+
+        if canUseLiteralFastPath(options: options) {
+            let needle = literalNeedle(query: query, options: options)
+            guard !needle.isEmpty, length > 0 else { return nil }
+            let compare = literalCompareOptions(options: options)
+            switch direction {
+            case .forward:
+                if clamped < length {
+                    let hit = source.range(of: needle, options: compare, range: NSRange(location: clamped, length: length - clamped))
+                    if hit.location != NSNotFound { return hit }
+                }
+                guard wrap else { return nil }
+                let wrapped = source.range(of: needle, options: compare, range: NSRange(location: 0, length: length))
+                return wrapped.location != NSNotFound ? wrapped : nil
+            case .backward:
+                var backwardOptions = compare
+                backwardOptions.insert(.backwards)
+                if clamped > 0 {
+                    let needleLen = (needle as NSString).length
+                    var probeEnd = min(length, clamped + max(0, needleLen - 1))
+                    while probeEnd > 0 {
+                        let hit = source.range(of: needle, options: backwardOptions, range: NSRange(location: 0, length: probeEnd))
+                        guard hit.location != NSNotFound else { break }
+                        if hit.location < clamped { return hit }
+                        probeEnd = hit.location
+                    }
+                }
+                guard wrap else { return nil }
+                let wrapped = source.range(of: needle, options: backwardOptions, range: NSRange(location: 0, length: length))
+                return wrapped.location != NSNotFound ? wrapped : nil
+            }
+        }
+
+        let regex = try expression(query: query, options: options)
+        let matchingOptions: NSRegularExpression.MatchingOptions = [.withTransparentBounds, .withoutAnchoringBounds]
         switch direction {
         case .forward:
-            return all.first(where: { $0.location >= location }) ?? (wrap ? all[0] : nil)
+            if let hit = regex.firstMatch(
+                in: text,
+                options: matchingOptions,
+                range: NSRange(location: clamped, length: length - clamped)
+            ) {
+                return hit.range
+            }
+            guard wrap else { return nil }
+            return regex.firstMatch(in: text, options: matchingOptions, range: NSRange(location: 0, length: length))?.range
         case .backward:
+            let all = results(regex, in: text, range: nil).map(\.range)
+            guard !all.isEmpty else { return nil }
             return all.last(where: { $0.location < location }) ?? (wrap ? all.last : nil)
         }
     }
@@ -243,17 +373,55 @@ public enum SearchEngine {
         in searchRange: NSRange? = nil
     ) throws -> (text: String, count: Int) {
         guard !query.isEmpty else { return (text, 0) }
+        let source = text as NSString
+
+        if canUseLiteralFastPath(options: options) {
+            let needle = literalNeedle(query: query, options: options)
+            let ranges = literalMatches(in: source, needle: needle, options: options, range: searchRange)
+            guard !ranges.isEmpty else { return (text, 0) }
+            let fixed = options.mode == .extended ? decodeExtended(replacement) : replacement
+            var chunks: [String] = []
+            chunks.reserveCapacity(ranges.count * 2 + 1)
+            var cursor = 0
+            for range in ranges {
+                if range.location > cursor {
+                    chunks.append(source.substring(with: NSRange(location: cursor, length: range.location - cursor)))
+                }
+                chunks.append(fixed)
+                cursor = NSMaxRange(range)
+            }
+            if cursor < source.length {
+                chunks.append(source.substring(with: NSRange(location: cursor, length: source.length - cursor)))
+            }
+            return (chunks.joined(), ranges.count)
+        }
+
         let expression = try expression(query: query, options: options)
         let all = results(expression, in: text, range: searchRange)
         guard !all.isEmpty else { return (text, 0) }
-        let mutable = NSMutableString(string: text)
-        for match in all.reversed() {
-            mutable.replaceCharacters(
-                in: match.range,
-                with: replacementText(replacement, match: match, text: text, options: options)
-            )
+        let fixedReplacement: String? = switch options.mode {
+        case .normal: replacement
+        case .extended: decodeExtended(replacement)
+        case .regularExpression: nil
         }
-        return (mutable as String, all.count)
+        var chunks: [String] = []
+        chunks.reserveCapacity(all.count * 2 + 1)
+        var cursor = 0
+        for match in all {
+            if match.range.location > cursor {
+                chunks.append(source.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+            }
+            if let fixedReplacement {
+                chunks.append(fixedReplacement)
+            } else {
+                chunks.append(replacementText(replacement, match: match, text: text, options: options))
+            }
+            cursor = NSMaxRange(match.range)
+        }
+        if cursor < source.length {
+            chunks.append(source.substring(with: NSRange(location: cursor, length: source.length - cursor)))
+        }
+        return (chunks.joined(), all.count)
     }
 
     public static func replaceMatch(
@@ -265,14 +433,42 @@ public enum SearchEngine {
         in searchRange: NSRange? = nil
     ) throws -> (text: String, replacementRange: NSRange) {
         guard !query.isEmpty else { return (text, range) }
+        let source = text as NSString
+        let totalLength = source.length
+        guard !isInvalidExplicitRange(searchRange, length: totalLength),
+              range.location != NSNotFound,
+              range.location >= 0,
+              range.length >= 0,
+              NSMaxRange(range) <= totalLength
+        else { return (text, range) }
+        let bounds = boundedRange(searchRange, length: totalLength)
+        guard range.location >= bounds.location, NSMaxRange(range) <= NSMaxRange(bounds) else {
+            return (text, range)
+        }
+
+        if canUseLiteralFastPath(options: options) {
+            let needle = literalNeedle(query: query, options: options)
+            guard !needle.isEmpty else { return (text, range) }
+            let hit = source.range(of: needle, options: literalCompareOptions(options: options), range: range)
+            guard hit == range else { return (text, range) }
+            let value = options.mode == .extended ? decodeExtended(replacement) : replacement
+            let result = source.replacingCharacters(in: range, with: value)
+            return (result, NSRange(location: range.location, length: (value as NSString).length))
+        }
+
         let expression = try expression(query: query, options: options)
-        // Match against the document, not an isolated substring: lookarounds,
-        // anchors, and whole-word boundaries must retain their real context.
-        guard let match = results(expression, in: text, range: searchRange).first(where: { $0.range == range }) else {
+        // Match against the full document with transparent bounds: lookarounds,
+        // anchors, and whole-word boundaries keep real context without scanning
+        // the entire document.
+        guard let match = expression.firstMatch(
+            in: text,
+            options: [.withTransparentBounds, .withoutAnchoringBounds],
+            range: range
+        ), match.range == range else {
             return (text, range)
         }
         let value = replacementText(replacement, match: match, text: text, options: options)
-        let result = (text as NSString).replacingCharacters(in: range, with: value)
+        let result = source.replacingCharacters(in: range, with: value)
         return (
             result,
             NSRange(location: range.location, length: (value as NSString).length)
@@ -406,8 +602,16 @@ public enum TextTransformation: String, CaseIterable, Identifiable, Sendable {
             return text.capitalized
         case .trimTrailingWhitespace:
             return text
-                .components(separatedBy: "\n")
-                .map { $0.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression) }
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map { line -> Substring in
+                    var end = line.endIndex
+                    while end > line.startIndex {
+                        let prev = line.index(before: end)
+                        let ch = line[prev]
+                        if ch == " " || ch == "\t" { end = prev } else { break }
+                    }
+                    return line[..<end]
+                }
                 .joined(separator: "\n")
         case .sortLinesAscending:
             return text.components(separatedBy: "\n").sorted {
@@ -549,96 +753,113 @@ public enum JSONFolding {
     /// opening brace remain available); the closing line is part of the hidden
     /// range, matching Scintilla/Notepad++'s fold contraction behavior.
     public static func regions(in source: String) -> [Int: NSRange] {
-        let text = source as NSString
-        guard text.length > 0 else { return [:] }
-        // Track line starts during the lexical scan. Calling
-        // TextStatistics.lineAndColumn for every delimiter repeatedly creates
-        // prefixes and turns deeply nested/large JSON into an avoidable O(n²)
-        // operation.
-        var lineStarts = [0]
-        lineStarts.reserveCapacity(max(1, text.length / 40))
-        var stack: [(character: unichar, location: Int, line: Int)] = []
-        // Defer turning pairs into ranges until the lexical scan has ended.
-        // While visiting a closing delimiter, the start of the *next* line
-        // has not been recorded yet. Building the range at that point makes
-        // every container whose close is not followed by a newline extend to
-        // EOF (for example, line 28's short `cascader` array in large JSON).
-        var completed: [(openLine: Int, closeLine: Int)] = []
-        var index = 0
-        var line = 1
-        var inString = false
-        var escaped = false
-        while index < text.length {
-            let character = text.character(at: index)
-            if inString {
-                if escaped { escaped = false }
-                else if character == 92 { escaped = true }
-                else if character == 34 { inString = false }
-                if character == 10 {
-                    line += 1
-                    lineStarts.append(index + 1)
+        guard !source.isEmpty else { return [:] }
+        var sourceCopy = source
+        sourceCopy.makeContiguousUTF8()
+        return sourceCopy.utf8.withContiguousStorageIfAvailable { bytes -> [Int: NSRange] in
+            let count = bytes.count
+            guard count > 0 else { return [:] }
+            var lineStarts = [0]
+            lineStarts.reserveCapacity(max(1, count / 40))
+            var stack: [(byte: UInt8, line: Int)] = []
+            var completed: [(openLine: Int, closeLine: Int)] = []
+            var i = 0
+            var utf16 = 0
+            var line = 1
+            var inString = false
+            var escaped = false
+
+            @inline(__always)
+            func advanceUTF16(_ byte: UInt8) {
+                if byte & 0xC0 != 0x80 {
+                    utf16 += byte >= 0xF0 ? 2 : 1
                 }
-                index += 1
-                continue
             }
-            if character == 34 { inString = true; index += 1; continue }
-            if character == 47, index + 1 < text.length {
-                let next = text.character(at: index + 1)
-                if next == 47 {
-                    index += 2
-                    while index < text.length, text.character(at: index) != 10 { index += 1 }
-                    continue
-                }
-                if next == 42 {
-                    index += 2
-                    while index + 1 < text.length {
-                        if text.character(at: index) == 42, text.character(at: index + 1) == 47 {
-                            index += 2
-                            break
-                        }
-                        if text.character(at: index) == 10 {
-                            line += 1
-                            lineStarts.append(index + 1)
-                        }
-                        index += 1
+
+            while i < count {
+                let b = bytes[i]
+                if inString {
+                    if escaped { escaped = false }
+                    else if b == 92 { escaped = true }
+                    else if b == 34 { inString = false }
+                    advanceUTF16(b)
+                    if b == 10 {
+                        line += 1
+                        lineStarts.append(utf16)
                     }
+                    i += 1
                     continue
                 }
+                if b == 34 {
+                    inString = true
+                    utf16 += 1
+                    i += 1
+                    continue
+                }
+                if b == 47, i + 1 < count {
+                    let next = bytes[i + 1]
+                    if next == 47 {
+                        utf16 += 2
+                        i += 2
+                        while i < count, bytes[i] != 10 {
+                            advanceUTF16(bytes[i])
+                            i += 1
+                        }
+                        continue
+                    }
+                    if next == 42 {
+                        utf16 += 2
+                        i += 2
+                        while i + 1 < count {
+                            let cur = bytes[i]
+                            if cur == 42, bytes[i + 1] == 47 {
+                                utf16 += 2
+                                i += 2
+                                break
+                            }
+                            advanceUTF16(cur)
+                            if cur == 10 {
+                                line += 1
+                                lineStarts.append(utf16)
+                            }
+                            i += 1
+                        }
+                        if i == count - 1 {
+                            advanceUTF16(bytes[i])
+                            i += 1
+                        }
+                        continue
+                    }
+                }
+                if b == 123 || b == 91 {
+                    stack.append((b, line))
+                } else if (b == 125 || b == 93), let opening = stack.last,
+                          (opening.byte == 123 && b == 125) || (opening.byte == 91 && b == 93) {
+                    stack.removeLast()
+                    if line > opening.line {
+                        completed.append((openLine: opening.line, closeLine: line))
+                    }
+                }
+                advanceUTF16(b)
+                if b == 10 {
+                    line += 1
+                    lineStarts.append(utf16)
+                }
+                i += 1
             }
-            let isOpening = character == 123 || character == 91
-            if isOpening {
-                stack.append((character, index, line))
-            } else if (character == 125 || character == 93), let opening = stack.last,
-                      (opening.character == 123 && character == 125) || (opening.character == 91 && character == 93) {
-                stack.removeLast()
-                let openLine = opening.line
-                let closeLine = line
-                if closeLine > openLine + 0 {
-                    completed.append((openLine: openLine, closeLine: closeLine))
+
+            var result: [Int: NSRange] = [:]
+            result.reserveCapacity(completed.count)
+            for pair in completed {
+                guard pair.openLine < lineStarts.count else { continue }
+                let start = lineStarts[pair.openLine]
+                let end = pair.closeLine < lineStarts.count ? lineStarts[pair.closeLine] : utf16
+                if end > start {
+                    result[pair.openLine] = NSRange(location: start, length: end - start)
                 }
             }
-            if character == 10 {
-                line += 1
-                lineStarts.append(index + 1)
-            }
-            index += 1
-        }
-        var result: [Int: NSRange] = [:]
-        result.reserveCapacity(completed.count)
-        for pair in completed {
-            guard pair.openLine < lineStarts.count else { continue }
-            let start = lineStarts[pair.openLine]
-            // After the scan, lineStarts contains the start of the line after
-            // the matching close whenever that line exists. This includes the
-            // complete closing line without hiding unrelated trailing text.
-            let end = pair.closeLine < lineStarts.count
-                ? lineStarts[pair.closeLine]
-                : text.length
-            if end > start {
-                result[pair.openLine] = NSRange(location: start, length: end - start)
-            }
-        }
-        return result
+            return result
+        } ?? [:]
     }
 }
 
@@ -646,109 +867,120 @@ public enum JSONFolding {
 /// fold points — parentheses and brackets are too noisy for an outline fold.
 public enum BraceFolding {
     public static func regions(in source: String) -> [Int: NSRange] {
-        let text = source as NSString
-        guard text.length > 0 else { return [:] }
-        var lineStarts = [0]
-        lineStarts.reserveCapacity(max(1, text.length / 40))
-        var stack: [(location: Int, line: Int)] = []
-        var completed: [(openLine: Int, closeLine: Int)] = []
-        var index = 0
-        var line = 1
-        var inString = false
-        var stringDelimiter: unichar = 0
-        var escaped = false
-        var inLineComment = false
-        var inBlockComment = false
+        guard !source.isEmpty else { return [:] }
+        var sourceCopy = source
+        sourceCopy.makeContiguousUTF8()
+        return sourceCopy.utf8.withContiguousStorageIfAvailable { bytes -> [Int: NSRange] in
+            let count = bytes.count
+            guard count > 0 else { return [:] }
+            var lineStarts = [0]
+            lineStarts.reserveCapacity(max(1, count / 40))
+            var stack: [Int] = []
+            var completed: [(openLine: Int, closeLine: Int)] = []
+            var i = 0
+            var utf16 = 0
+            var line = 1
+            var inString = false
+            var stringDelimiter: UInt8 = 0
+            var escaped = false
+            var inLineComment = false
+            var inBlockComment = false
 
-        while index < text.length {
-            let character = text.character(at: index)
-
-            if inLineComment {
-                if character == 10 {
-                    inLineComment = false
-                    line += 1
-                    lineStarts.append(index + 1)
+            @inline(__always)
+            func advanceUTF16(_ byte: UInt8) {
+                if byte & 0xC0 != 0x80 {
+                    utf16 += byte >= 0xF0 ? 2 : 1
                 }
-                index += 1
-                continue
             }
-            if inBlockComment {
-                if character == 42, index + 1 < text.length, text.character(at: index + 1) == 47 {
-                    index += 2
-                    inBlockComment = false
+
+            while i < count {
+                let b = bytes[i]
+                if inLineComment {
+                    advanceUTF16(b)
+                    if b == 10 {
+                        inLineComment = false
+                        line += 1
+                        lineStarts.append(utf16)
+                    }
+                    i += 1
                     continue
                 }
-                if character == 10 {
-                    line += 1
-                    lineStarts.append(index + 1)
-                }
-                index += 1
-                continue
-            }
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if character == 92 {
-                    escaped = true
-                } else if character == stringDelimiter {
-                    inString = false
-                }
-                if character == 10 {
-                    line += 1
-                    lineStarts.append(index + 1)
-                }
-                index += 1
-                continue
-            }
-
-            if character == 34 || character == 39 { // " or '
-                inString = true
-                stringDelimiter = character
-                index += 1
-                continue
-            }
-            if character == 47, index + 1 < text.length {
-                let next = text.character(at: index + 1)
-                if next == 47 {
-                    inLineComment = true
-                    index += 2
+                if inBlockComment {
+                    if b == 42, i + 1 < count, bytes[i + 1] == 47 {
+                        utf16 += 2
+                        i += 2
+                        inBlockComment = false
+                        continue
+                    }
+                    advanceUTF16(b)
+                    if b == 10 {
+                        line += 1
+                        lineStarts.append(utf16)
+                    }
+                    i += 1
                     continue
                 }
-                if next == 42 {
-                    inBlockComment = true
-                    index += 2
+                if inString {
+                    if escaped { escaped = false }
+                    else if b == 92 { escaped = true }
+                    else if b == stringDelimiter { inString = false }
+                    advanceUTF16(b)
+                    if b == 10 {
+                        line += 1
+                        lineStarts.append(utf16)
+                    }
+                    i += 1
                     continue
                 }
+                if b == 34 || b == 39 {
+                    inString = true
+                    stringDelimiter = b
+                    utf16 += 1
+                    i += 1
+                    continue
+                }
+                if b == 47, i + 1 < count {
+                    let next = bytes[i + 1]
+                    if next == 47 {
+                        inLineComment = true
+                        utf16 += 2
+                        i += 2
+                        continue
+                    }
+                    if next == 42 {
+                        inBlockComment = true
+                        utf16 += 2
+                        i += 2
+                        continue
+                    }
+                }
+                if b == 123 {
+                    stack.append(line)
+                } else if b == 125, let openLine = stack.popLast() {
+                    if line > openLine {
+                        completed.append((openLine: openLine, closeLine: line))
+                    }
+                }
+                advanceUTF16(b)
+                if b == 10 {
+                    line += 1
+                    lineStarts.append(utf16)
+                }
+                i += 1
             }
 
-            if character == 123 {
-                stack.append((index, line))
-            } else if character == 125, let opening = stack.popLast() {
-                if line > opening.line {
-                    completed.append((openLine: opening.line, closeLine: line))
+            var result: [Int: NSRange] = [:]
+            result.reserveCapacity(completed.count)
+            for pair in completed {
+                guard pair.openLine < lineStarts.count else { continue }
+                let start = lineStarts[pair.openLine]
+                let end = pair.closeLine < lineStarts.count ? lineStarts[pair.closeLine] : utf16
+                if end > start {
+                    result[pair.openLine] = NSRange(location: start, length: end - start)
                 }
             }
-
-            if character == 10 {
-                line += 1
-                lineStarts.append(index + 1)
-            }
-            index += 1
-        }
-
-        var result: [Int: NSRange] = [:]
-        result.reserveCapacity(completed.count)
-        for pair in completed {
-            guard pair.openLine < lineStarts.count else { continue }
-            let start = lineStarts[pair.openLine]
-            let end = pair.closeLine < lineStarts.count
-                ? lineStarts[pair.closeLine]
-                : text.length
-            if end > start {
-                result[pair.openLine] = NSRange(location: start, length: end - start)
-            }
-        }
-        return result
+            return result
+        } ?? [:]
     }
 
     public static func supports(_ language: SyntaxLanguage) -> Bool {
@@ -954,32 +1186,110 @@ public enum JSONValueEditing {
     }
 }
 
+/// Fast single-pass UTF-8 → UTF-16 line-start index shared by search,
+/// navigation, column selection and outline tools to eliminate O(M×N) rescans.
+public struct LineStartIndex: Sendable, Equatable {
+    public let starts: [Int]
+    public let utf16Length: Int
+    public let lineCount: Int
+
+    public init(text: String) {
+        var copy = text
+        copy.makeContiguousUTF8()
+        var builtStarts = [0]
+        var totalUTF16 = 0
+        var lfCount = 1
+        copy.utf8.withContiguousStorageIfAvailable { bytes in
+            builtStarts.reserveCapacity(max(1, bytes.count / 40))
+            var prev: UInt8 = 0
+            for byte in bytes {
+                if byte == 0x0A {
+                    if prev != 0x0D { lfCount += 1 }
+                    totalUTF16 += 1
+                    builtStarts.append(totalUTF16)
+                } else if byte & 0xC0 != 0x80 {
+                    totalUTF16 += byte >= 0xF0 ? 2 : 1
+                }
+                prev = byte
+            }
+        }
+        self.starts = builtStarts
+        self.utf16Length = totalUTF16
+        self.lineCount = lfCount
+    }
+
+    public init(starts: [Int], utf16Length: Int, lineCount: Int? = nil) {
+        self.starts = starts.isEmpty ? [0] : starts
+        self.utf16Length = max(0, utf16Length)
+        self.lineCount = lineCount ?? max(1, starts.count)
+    }
+
+    public func lineAndColumn(atUTF16Location location: Int) -> (line: Int, column: Int) {
+        let safe = min(max(location, 0), utf16Length)
+        let idx = zeroBasedLine(atUTF16Location: safe)
+        return (idx + 1, safe - starts[idx] + 1)
+    }
+
+    public func lineNumber(atUTF16Offset location: Int) -> Int {
+        zeroBasedLine(atUTF16Location: min(max(location, 0), utf16Length)) + 1
+    }
+
+    public func zeroBasedLine(atUTF16Location location: Int) -> Int {
+        let safe = min(max(location, 0), utf16Length)
+        var low = 0
+        var high = starts.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if starts[mid] <= safe { low = mid + 1 } else { high = mid }
+        }
+        return max(0, low - 1)
+    }
+
+    public func fullLineRange(atZeroBasedLine line: Int) -> NSRange {
+        let clamped = min(max(line, 0), starts.count - 1)
+        let start = starts[clamped]
+        let end = clamped + 1 < starts.count ? starts[clamped + 1] : utf16Length
+        return NSRange(location: start, length: max(0, end - start))
+    }
+}
+
 public enum TextStatistics {
     public static func lineAndColumn(in text: String, utf16Location: Int) -> (line: Int, column: Int) {
-        let nsText = text as NSString
-        let safeLocation = min(max(utf16Location, 0), nsText.length)
+        guard utf16Location > 0, !text.isEmpty else { return (1, 1) }
+        var copy = text
+        copy.makeContiguousUTF8()
         var line = 1
         var lineStart = 0
-        var index = 0
-        while index < safeLocation {
-            if nsText.character(at: index) == 10 {
-                line += 1
-                lineStart = index + 1
+        var utf16 = 0
+        copy.utf8.withContiguousStorageIfAvailable { bytes in
+            for byte in bytes {
+                if utf16 >= utf16Location { break }
+                if byte == 0x0A {
+                    utf16 += 1
+                    line += 1
+                    lineStart = utf16
+                } else if byte & 0xC0 != 0x80 {
+                    utf16 += byte >= 0xF0 ? 2 : 1
+                }
             }
-            index += 1
         }
-        return (line, safeLocation - lineStart + 1)
+        let safeLocation = min(utf16Location, utf16)
+        return (line, max(1, safeLocation - lineStart + 1))
     }
 
     /// Counts "\n" characters. A CR LF pair is one Character in Swift, so an
     /// LF directly after CR is not a "\n" character; scanning UTF-8 bytes
     /// with that rule matches the Character count without grapheme breaking.
     public static func lineCount(in text: String) -> Int {
+        var copy = text
+        copy.makeContiguousUTF8()
         var count = 1
-        var previous: UInt8 = 0
-        for byte in text.utf8 {
-            if byte == 0x0A, previous != 0x0D { count += 1 }
-            previous = byte
+        copy.utf8.withContiguousStorageIfAvailable { bytes in
+            var previous: UInt8 = 0
+            for byte in bytes {
+                if byte == 0x0A, previous != 0x0D { count += 1 }
+                previous = byte
+            }
         }
         return count
     }
@@ -1101,17 +1411,33 @@ public struct RectangularSelection: Equatable, Sendable {
 /// The result intentionally keeps zero-length ranges for short lines so column
 /// paste can pad those lines to the requested insertion column.
 public enum RectangularSelectionEngine {
+    public struct ReplacementPlan: Equatable, Sendable {
+        public let affectedRange: NSRange
+        public let replacementText: String
+        public let nextSelection: RectangularSelection?
+        public let caretLocation: Int
+    }
+
     public static func selection(in text: String, anchor: Int, head: Int) -> RectangularSelection {
-        let nsText = text as NSString
-        let lines = lineRanges(in: nsText)
-        let anchorPosition = position(of: anchor, in: lines, textLength: nsText.length)
-        let headPosition = position(of: head, in: lines, textLength: nsText.length)
+        let index = LineStartIndex(text: text)
+        return selection(in: text as NSString, lineStarts: index.starts, anchor: anchor, head: head)
+    }
+
+    public static func selection(
+        in nsText: NSString,
+        lineStarts: [Int],
+        anchor: Int,
+        head: Int
+    ) -> RectangularSelection {
+        let anchorPos = position(of: anchor, in: nsText, lineStarts: lineStarts)
+        let headPos = position(of: head, in: nsText, lineStarts: lineStarts)
         return selection(
-            in: text,
-            startLine: min(anchorPosition.line, headPosition.line),
-            endLine: max(anchorPosition.line, headPosition.line),
-            startColumn: min(anchorPosition.column, headPosition.column),
-            endColumn: max(anchorPosition.column, headPosition.column)
+            in: nsText,
+            lineStarts: lineStarts,
+            startLine: min(anchorPos.line, headPos.line),
+            endLine: max(anchorPos.line, headPos.line),
+            startColumn: min(anchorPos.column, headPos.column),
+            endColumn: max(anchorPos.column, headPos.column)
         )
     }
 
@@ -1125,60 +1451,154 @@ public enum RectangularSelectionEngine {
         startColumn: Int,
         endColumn: Int
     ) -> RectangularSelection {
-        let nsText = text as NSString
-        let lines = lineRanges(in: nsText)
-        let firstLine = min(max(min(startLine, endLine), 0), lines.count - 1)
-        let lastLine = min(max(max(startLine, endLine), firstLine), lines.count - 1)
+        let index = LineStartIndex(text: text)
+        return selection(
+            in: text as NSString,
+            lineStarts: index.starts,
+            startLine: startLine,
+            endLine: endLine,
+            startColumn: startColumn,
+            endColumn: endColumn
+        )
+    }
+
+    public static func selection(
+        in nsText: NSString,
+        lineStarts: [Int],
+        startLine: Int,
+        endLine: Int,
+        startColumn: Int,
+        endColumn: Int
+    ) -> RectangularSelection {
+        let starts = lineStarts.isEmpty ? [0] : lineStarts
+        let lineCount = starts.count
+        let firstLine = min(max(min(startLine, endLine), 0), lineCount - 1)
+        let lastLine = min(max(max(startLine, endLine), firstLine), lineCount - 1)
         let lowerColumn = max(min(startColumn, endColumn), 0)
         let upperColumn = max(max(startColumn, endColumn), lowerColumn)
 
-        let ranges = lines[firstLine...lastLine].map { line -> NSRange in
-            let lineLength = line.length
-            let rangeStart = min(lowerColumn, lineLength)
-            let rangeEnd = min(upperColumn, lineLength)
-            return NSRange(
-                location: line.location + rangeStart,
+        var ranges: [NSRange] = []
+        ranges.reserveCapacity(lastLine - firstLine + 1)
+        for line in firstLine...lastLine {
+            let lineRange = contentRange(forLine: line, in: nsText, lineStarts: starts)
+            let rangeStart = min(lowerColumn, lineRange.length)
+            let rangeEnd = min(upperColumn, lineRange.length)
+            ranges.append(NSRange(
+                location: lineRange.location + rangeStart,
                 length: max(0, rangeEnd - rangeStart)
-            )
+            ))
         }
         return RectangularSelection(ranges: ranges, startColumn: lowerColumn, endColumn: upperColumn)
     }
 
-    private static func lineRanges(in text: NSString) -> [NSRange] {
-        guard text.length > 0 else { return [NSRange(location: 0, length: 0)] }
-        var result: [NSRange] = []
-        var cursor = 0
-        while cursor < text.length {
-            let fullRange = text.lineRange(for: NSRange(location: cursor, length: 0))
-            var contentEnd = NSMaxRange(fullRange)
-            while contentEnd > fullRange.location {
-                let character = text.character(at: contentEnd - 1)
-                guard character == 10 || character == 13 else { break }
-                contentEnd -= 1
+    /// Computes a single minimal slice replacement for a rectangular selection
+    /// in O(affectedSpan) instead of O(lines × documentLength).
+    public static func planReplacement(
+        in nsText: NSString,
+        lineStarts: [Int],
+        selection: RectangularSelection,
+        with replacement: String
+    ) -> ReplacementPlan? {
+        guard let first = selection.ranges.first, let last = selection.ranges.last else { return nil }
+        let starts = lineStarts.isEmpty ? [0] : lineStarts
+        let totalLength = nsText.length
+        let affectedStart = min(max(0, first.location), totalLength)
+        let affectedEnd = min(max(affectedStart, NSMaxRange(last)), totalLength)
+        let affectedRange = NSRange(location: affectedStart, length: affectedEnd - affectedStart)
+
+        let replacementLines = replacement.components(separatedBy: .newlines)
+        let distributesLines = replacementLines.count == selection.ranges.count
+        let replacementIsUniform = !distributesLines || Set(replacementLines).count <= 1
+        let insertedUniform = distributesLines ? (replacementLines.first ?? "") : replacement
+        let nextCaretColumn = selection.startColumn + (insertedUniform as NSString).length
+
+        let firstLineIndex = zeroBasedLine(at: affectedStart, in: starts)
+        var chunks: [String] = []
+        chunks.reserveCapacity(selection.ranges.count * 2 + 1)
+        var cursor = affectedStart
+        var cumulativeDelta = 0
+        var nextRanges: [NSRange] = []
+        if replacementIsUniform {
+            nextRanges.reserveCapacity(selection.ranges.count)
+        }
+
+        for (i, rawRange) in selection.ranges.enumerated() {
+            let loc = min(max(cursor, rawRange.location), totalLength)
+            if loc > cursor {
+                chunks.append(nsText.substring(with: NSRange(location: cursor, length: loc - cursor)))
             }
-            result.append(NSRange(location: fullRange.location, length: contentEnd - fullRange.location))
-            cursor = NSMaxRange(fullRange)
+            let safeLength = min(max(0, rawRange.length), totalLength - loc)
+            let lineIdx = min(firstLineIndex + i, starts.count - 1)
+            let oldLine = contentRange(forLine: lineIdx, in: nsText, lineStarts: starts)
+            let newLineStart = oldLine.location + cumulativeDelta
+
+            var value = distributesLines ? replacementLines[i] : replacement
+            if !value.isEmpty {
+                let existingColumn = max(0, loc - oldLine.location)
+                if existingColumn < selection.startColumn {
+                    value = String(repeating: " ", count: selection.startColumn - existingColumn) + value
+                }
+            }
+            let valueUTF16Len = (value as NSString).length
+            chunks.append(value)
+
+            let lineDelta = valueUTF16Len - safeLength
+            if replacementIsUniform {
+                let newContentLen = max(0, oldLine.length + lineDelta)
+                let col = min(nextCaretColumn, newContentLen)
+                nextRanges.append(NSRange(location: newLineStart + col, length: 0))
+            }
+            cumulativeDelta += lineDelta
+            cursor = loc + safeLength
         }
-        if text.character(at: text.length - 1) == 10 || text.character(at: text.length - 1) == 13 {
-            result.append(NSRange(location: text.length, length: 0))
+        if cursor < affectedEnd {
+            chunks.append(nsText.substring(with: NSRange(location: cursor, length: affectedEnd - cursor)))
         }
-        return result
+
+        let replacementText = chunks.joined()
+        let nextSelection: RectangularSelection? = replacementIsUniform
+            ? RectangularSelection(ranges: nextRanges, startColumn: nextCaretColumn, endColumn: nextCaretColumn)
+            : nil
+        let caret = nextRanges.first?.location ?? min(affectedStart, totalLength + cumulativeDelta)
+        return ReplacementPlan(
+            affectedRange: affectedRange,
+            replacementText: replacementText,
+            nextSelection: nextSelection,
+            caretLocation: caret
+        )
+    }
+
+    private static func zeroBasedLine(at location: Int, in starts: [Int]) -> Int {
+        var low = 0
+        var high = starts.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if starts[mid] <= location { low = mid + 1 } else { high = mid }
+        }
+        return max(0, low - 1)
+    }
+
+    private static func contentRange(forLine line: Int, in text: NSString, lineStarts: [Int]) -> NSRange {
+        let start = lineStarts[line]
+        var end = line + 1 < lineStarts.count ? lineStarts[line + 1] : text.length
+        while end > start {
+            let ch = text.character(at: end - 1)
+            if ch == 10 || ch == 13 { end -= 1 } else { break }
+        }
+        return NSRange(location: start, length: max(0, end - start))
     }
 
     private static func position(
         of rawLocation: Int,
-        in lines: [NSRange],
-        textLength: Int
+        in text: NSString,
+        lineStarts: [Int]
     ) -> (line: Int, column: Int) {
-        let location = min(max(rawLocation, 0), textLength)
-        for (index, line) in lines.enumerated() {
-            if location <= NSMaxRange(line) {
-                return (index, max(0, location - line.location))
-            }
-        }
-        let lastIndex = max(lines.count - 1, 0)
-        let last = lines[lastIndex]
-        return (lastIndex, last.length)
+        let starts = lineStarts.isEmpty ? [0] : lineStarts
+        let location = min(max(rawLocation, 0), text.length)
+        let line = zeroBasedLine(at: location, in: starts)
+        let content = contentRange(forLine: line, in: text, lineStarts: starts)
+        let column = min(max(0, location - content.location), content.length)
+        return (line, column)
     }
 }
 
@@ -1494,11 +1914,21 @@ struct WorkspaceSessionSnapshot: Codable, Equatable {
 
 /// Mirrors the legacy defaults session to an atomic file and a previous version.
 /// Failed decoding never becomes an empty session; original bytes are retained.
-final class WorkspaceSessionArchive {
+final class WorkspaceSessionArchive: @unchecked Sendable {
     let directoryURL: URL
     private let defaults: UserDefaults
     private let key: String
     private let fileManager = FileManager.default
+    private let lock = NSLock()
+    private var lastSavedSnapshot: WorkspaceSessionSnapshot?
+    private var lastSavedData: Data?
+    private var lastHistoryDate: Date?
+    private lazy var historyDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        return formatter
+    }()
 
     init(directoryURL: URL, defaults: UserDefaults, key: String) {
         self.directoryURL = directoryURL
@@ -1510,6 +1940,11 @@ final class WorkspaceSessionArchive {
     private var backupURL: URL { directoryURL.appendingPathComponent("session.backup.json") }
 
     func load() throws -> WorkspaceSessionSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        lastSavedSnapshot = nil
+        lastSavedData = nil
+        lastHistoryDate = nil
         let candidates = [
             try readIfPresent(primaryURL), defaults.data(forKey: key),
             try readIfPresent(backupURL), defaults.data(forKey: key + ".backup")
@@ -1531,21 +1966,39 @@ final class WorkspaceSessionArchive {
     }
 
     func save(_ session: WorkspaceSessionSnapshot) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try validate(session)
+        if lastSavedSnapshot == session, fileManager.fileExists(atPath: primaryURL.path) {
+            return
+        }
         let data = try JSONEncoder().encode(session)
-        _ = try decode(data)
         try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        let previous = try readIfPresent(primaryURL) ?? defaults.data(forKey: key)
-        if let previous, previous != data {
-            if let previousSession = try? decode(previous) {
-                try previous.write(to: backupURL, options: .atomic)
-                defaults.set(previous, forKey: key + ".backup")
-                try recordHistory(previous, previous: previousSession, next: session)
+
+        let previousData: Data?
+        let previousSnapshot: WorkspaceSessionSnapshot?
+        if let cachedData = lastSavedData, let cachedSnapshot = lastSavedSnapshot {
+            previousData = cachedData
+            previousSnapshot = cachedSnapshot
+        } else {
+            let diskData = try readIfPresent(primaryURL) ?? defaults.data(forKey: key)
+            previousData = diskData
+            previousSnapshot = diskData.flatMap { try? decode($0) }
+        }
+
+        if let previousData, previousData != data {
+            if let previousSnapshot {
+                try previousData.write(to: backupURL, options: .atomic)
+                defaults.set(previousData, forKey: key + ".backup")
+                try recordHistory(previousData, previous: previousSnapshot, next: session)
             } else {
-                try preserveUnreadable(previous)
+                try preserveUnreadable(previousData)
             }
         }
         try data.write(to: primaryURL, options: .atomic)
         defaults.set(data, forKey: key)
+        lastSavedSnapshot = session
+        lastSavedData = data
     }
 
     var historyDirectoryURL: URL { directoryURL.appendingPathComponent("history", isDirectory: true) }
@@ -1563,18 +2016,22 @@ final class WorkspaceSessionArchive {
     ) throws {
         let removesDocuments = !Set(previous.documents.map(\.id)).isSubset(of: next.documents.map(\.id))
         let removesGroups = !Set((previous.groups ?? []).map(\.id)).isSubset(of: (next.groups ?? []).map(\.id))
-        let existing = historyFiles()
-        let latest = existing.last.flatMap {
-            try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let isDue: Bool
+        if let lastHistoryDate {
+            isDue = now.timeIntervalSince(lastHistoryDate) >= Self.historyInterval
+        } else {
+            let existing = historyFiles()
+            let latest = existing.last.flatMap {
+                try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            }
+            lastHistoryDate = latest
+            isDue = latest.map { now.timeIntervalSince($0) >= Self.historyInterval } ?? true
         }
-        let isDue = latest.map { now.timeIntervalSince($0) >= Self.historyInterval } ?? true
         guard removesDocuments || removesGroups || isDue else { return }
         try fileManager.createDirectory(at: historyDirectoryURL, withIntermediateDirectories: true)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
-        let name = "session-\(formatter.string(from: now))\(removesDocuments || removesGroups ? "-before-removal" : "").json"
+        let name = "session-\(historyDateFormatter.string(from: now))\(removesDocuments || removesGroups ? "-before-removal" : "").json"
         try data.write(to: historyDirectoryURL.appendingPathComponent(name), options: .atomic)
+        lastHistoryDate = now
         for stale in historyFiles().dropLast(Self.historyLimit) {
             try? fileManager.removeItem(at: stale)
         }
@@ -1595,12 +2052,16 @@ final class WorkspaceSessionArchive {
         return try Data(contentsOf: url)
     }
 
-    private func decode(_ data: Data) throws -> WorkspaceSessionSnapshot {
-        let session = try JSONDecoder().decode(WorkspaceSessionSnapshot.self, from: data)
+    private func validate(_ session: WorkspaceSessionSnapshot) throws {
         guard Set(session.documents.map(\.id)).count == session.documents.count,
               Set((session.groups ?? []).map(\.id)).count == (session.groups ?? []).count,
               session.documents.allSatisfy({ $0.path != nil || $0.scratchContent != nil })
         else { throw CocoaError(.coderReadCorrupt) }
+    }
+
+    private func decode(_ data: Data) throws -> WorkspaceSessionSnapshot {
+        let session = try JSONDecoder().decode(WorkspaceSessionSnapshot.self, from: data)
+        try validate(session)
         return session
     }
 
@@ -1663,7 +2124,7 @@ public struct ScratchRecoveryRecord: Codable, Equatable, Sendable {
 }
 
 /// 将每个临时文档单独原子写入磁盘，并保留上一个可读版本。
-public final class ScratchRecoveryStore {
+public final class ScratchRecoveryStore: @unchecked Sendable {
     public let directoryURL: URL
 
     private let fileManager: FileManager
@@ -1916,20 +2377,28 @@ public struct FunctionListSymbol: Identifiable, Hashable, Sendable {
 }
 
 public enum FunctionListEngine: Sendable {
+    private static let compiledPatterns: [SyntaxLanguage: [NSRegularExpression]] = {
+        var result: [SyntaxLanguage: [NSRegularExpression]] = [:]
+        for language in SyntaxLanguage.allCases {
+            let list = patterns(for: language).compactMap {
+                try? NSRegularExpression(pattern: $0, options: [.anchorsMatchLines])
+            }
+            if !list.isEmpty { result[language] = list }
+        }
+        return result
+    }()
+
     public static func symbols(in text: String, language: SyntaxLanguage) -> [FunctionListSymbol] {
         guard !text.isEmpty else { return [] }
-        let patterns = patterns(for: language)
-        guard !patterns.isEmpty else { return [] }
+        guard let regexes = compiledPatterns[language], !regexes.isEmpty else { return [] }
 
         let nsText = text as NSString
         let full = NSRange(location: 0, length: nsText.length)
+        let lineIndex = LineStartIndex(text: text)
         var found: [FunctionListSymbol] = []
         var seen = Set<String>()
 
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else {
-                continue
-            }
+        for regex in regexes {
             regex.enumerateMatches(in: text, options: [], range: full) { match, _, _ in
                 guard let match, match.numberOfRanges >= 2 else { return }
                 let nameRange = match.range(at: 1)
@@ -1937,7 +2406,7 @@ public enum FunctionListEngine: Sendable {
                 let name = nsText.substring(with: nameRange)
                 let key = "\(match.range.location):\(name)"
                 guard seen.insert(key).inserted else { return }
-                let line = lineNumber(of: match.range.location, in: nsText)
+                let line = lineIndex.lineNumber(atUTF16Offset: match.range.location)
                 let detail = nsText.substring(with: match.range)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 found.append(
@@ -1987,23 +2456,5 @@ public enum FunctionListEngine: Sendable {
         default:
             return []
         }
-    }
-
-    private static func lineNumber(of utf16Offset: Int, in text: NSString) -> Int {
-        var line = 1
-        var index = 0
-        while index < utf16Offset && index < text.length {
-            let ch = text.character(at: index)
-            if ch == 10 { // \n
-                line += 1
-            } else if ch == 13 { // \r
-                line += 1
-                if index + 1 < utf16Offset && text.character(at: index + 1) == 10 {
-                    index += 1
-                }
-            }
-            index += 1
-        }
-        return line
     }
 }

@@ -139,6 +139,7 @@ struct WorkspaceRegression {
         precondition(groupRestart.documentGroups.first(where: { $0.id == leaf.id })?.parentID == top.id)
         precondition(direct.groupID == top.id)
         precondition(groupRestart.documents.first(where: { $0.id == note.id })?.groupID == leaf.id)
+        groupRestart.flushPendingChanges()
         print("PASS: three-level groups survive relaunch, reject cycles, and deletion retains children/documents")
 
         let vaultSuite = suite + ".vault"

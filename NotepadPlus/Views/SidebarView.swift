@@ -406,7 +406,7 @@ struct SidebarView: View {
 
     private func documentRow(_ document: EditorDocument, accent: Color) -> some View {
         SidebarDocumentRow(
-            document: document,
+            chrome: document.chrome,
             isActive: workspace.activeDocumentID == document.id,
             accent: accent,
             fontSize: preferences.sidebarDocumentFontSize
@@ -576,7 +576,7 @@ struct SidebarView: View {
 }
 
 private struct SidebarDocumentRow: View {
-    @ObservedObject var document: EditorDocument
+    @ObservedObject var chrome: EditorDocument.ChromeState
     let isActive: Bool
     let accent: Color
     let fontSize: Double
@@ -593,10 +593,10 @@ private struct SidebarDocumentRow: View {
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .accessibilityLabel("拖动文档")
-            Image(systemName: document.fileURL == nil ? "doc.badge.plus" : "doc.text")
+            Image(systemName: chrome.fileURL == nil ? "doc.badge.plus" : "doc.text")
                 .font(.system(size: max(11, fontSize)))
                 .foregroundStyle(isActive ? accent : .secondary)
-            Text(document.title)
+            Text(chrome.title)
                 .font(.system(size: fontSize, weight: isActive ? .semibold : .regular))
                 // Keep the inherited group colour on the filename itself so
                 // colour-coded groups remain scannable even when a row is not
@@ -604,7 +604,7 @@ private struct SidebarDocumentRow: View {
                 .foregroundStyle(accent)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            if document.isDirty {
+            if chrome.isDirty {
                 Circle()
                     .fill(accent)
                     .frame(width: 6, height: 6)
