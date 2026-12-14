@@ -11,8 +11,9 @@ struct JSONPathMatch: Identifiable {
 enum JSONPathEngine {
     enum Segment: Equatable { case key(String), index(Int), wildcard }
 
-    static func query(_ source: String, path: String) throws -> [JSONPathMatch] {
-        guard let data = source.data(using: .utf8) else { throw JSONPathError.invalidPath }
+    static func query(_ source: String, path: String, maxResults: Int = 2_000) throws -> [JSONPathMatch] {
+        let cleaned = JSONFormatter.stripComments(source)
+        guard let data = cleaned.data(using: .utf8) else { throw JSONPathError.invalidPath }
         let root = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         let segments = try parse(path)
         var values: [(String, Any)] = [("$", root)]
@@ -26,15 +27,24 @@ enum JSONPathEngine {
                     if let array = value as? [Any], array.indices.contains(index) { next.append((prefix + "[\(index)]", array[index])) }
                 case .wildcard:
                     if let object = value as? [String: Any] {
-                        for key in object.keys.sorted() { if let child = object[key] { next.append((prefix + "." + key, child)) } }
+                        for key in object.keys.sorted() {
+                            if let child = object[key] {
+                                next.append((prefix + "." + key, child))
+                                if next.count >= maxResults { break }
+                            }
+                        }
                     } else if let array = value as? [Any] {
-                        for (index, child) in array.enumerated() { next.append((prefix + "[\(index)]", child)) }
+                        for (index, child) in array.enumerated() {
+                            next.append((prefix + "[\(index)]", child))
+                            if next.count >= maxResults { break }
+                        }
                     }
                 }
+                if next.count >= maxResults { break }
             }
             values = next
         }
-        return values.map { JSONPathMatch(path: $0.0, value: $0.1) }
+        return values.prefix(maxResults).map { JSONPathMatch(path: $0.0, value: $0.1) }
     }
 
     private static func parse(_ path: String) throws -> [Segment] {

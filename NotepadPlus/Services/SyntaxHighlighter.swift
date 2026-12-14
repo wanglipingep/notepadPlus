@@ -12,6 +12,14 @@ struct EditorPalette {
     let type: UIColor
     let tag: UIColor
 
+    var bracketColors: [UIColor] {
+        [type, keyword, number]
+    }
+
+    var bracketMatchBackground: UIColor {
+        type.withAlphaComponent(0.32)
+    }
+
     static func resolve(
         appearance: EditorAppearance,
         traits: UITraitCollection,
@@ -160,16 +168,14 @@ enum SyntaxHighlighter {
             add(#""[^"]*"|'[^']*'"#, role: .string)
             add(#"/\*[\s\S]*?\*/"#, role: .comment)
         case .markdown:
-            add(#"(?m)^#{1,6}\s.*$"#, role: .keyword)
-            add(#"`{1,3}[^`]+`{1,3}"#, role: .string)
-            add(#"\*\*[^*]+\*\*|__[^_]+__"#, role: .type)
-            add(#"(?m)^>\s.*$"#, role: .comment)
-        case .json, .jsonc:
-            add(#""(?:\\.|[^"\\])*""#, role: .string)
-            // Re-apply keys after strings so keys retain their distinct color.
-            add(#""(?:\\.|[^"\\])*"(?=\s*:)"#, role: .tag)
-            add(#"\b(?:true|false|null)\b"#, role: .keyword)
-            add(#"//.*?$|/\*[\s\S]*?\*/"#, role: .comment, options: .anchorsMatchLines)
+            // Handled by dedicated single-pass Markdown lexer in `applyTemporary`.
+            break
+        case .json:
+            // Handled by dedicated single-pass JSON/JSONC lexer in `applyTemporary`.
+            break
+        case .sql:
+            // Handled by dedicated single-pass SQL lexer in `applyTemporary`.
+            break
         case .toml, .python, .shell, .yaml:
             add(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, role: .string)
             add(#"(?m)#.*$"#, role: .comment)
@@ -210,12 +216,21 @@ enum SyntaxHighlighter {
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: palette.foreground, range: effectiveRange)
 
-        if let rules = compiledRulesByLanguage[language], !rules.isEmpty {
-            for rule in rules {
-                let color = rule.role.color(in: palette)
-                rule.regex.enumerateMatches(in: source, options: [], range: effectiveRange) { result, _, _ in
-                    guard let result, result.range.length > 0 else { return }
-                    storage.addAttribute(.foregroundColor, value: color, range: result.range)
+        switch language {
+        case .json:
+            applyJSONSinglePass(storage: storage, source: source as NSString, range: effectiveRange, palette: palette)
+        case .sql:
+            applySQLSinglePass(storage: storage, source: source as NSString, range: effectiveRange, palette: palette)
+        case .markdown:
+            applyMarkdownSinglePass(storage: storage, source: source as NSString, range: effectiveRange, palette: palette)
+        default:
+            if let rules = compiledRulesByLanguage[language], !rules.isEmpty {
+                for rule in rules {
+                    let color = rule.role.color(in: palette)
+                    rule.regex.enumerateMatches(in: source, options: [], range: effectiveRange) { result, _, _ in
+                        guard let result, result.range.length > 0 else { return }
+                        storage.addAttribute(.foregroundColor, value: color, range: result.range)
+                    }
                 }
             }
         }
@@ -228,6 +243,422 @@ enum SyntaxHighlighter {
             }
         }
         storage.endEditing()
+    }
+
+    // MARK: - Single-Pass O(viewport) Lexers (JSON / SQL / Markdown)
+
+    /// Single-pass UTF-16 scanner for JSON & JSONC: distinct colors for keys,
+    /// strings, numbers, booleans (`true`/`false`), `null`, comments, and
+    /// depth-tinted structural brackets `{}` / `[]` with zero regex overhead.
+    private static func applyJSONSinglePass(
+        storage: NSTextStorage,
+        source: NSString,
+        range: NSRange,
+        palette: EditorPalette
+    ) {
+        let count = range.length
+        guard count > 0 else { return }
+        let base = range.location
+        var buf = [unichar](repeating: 0, count: count)
+        source.getCharacters(&buf, range: range)
+
+        let bracketPalette = palette.bracketColors
+        var depth = 0
+        var i = 0
+
+        while i < count {
+            let ch = buf[i]
+            // Whitespace
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+                i += 1
+                continue
+            }
+            // JSONC comments: // or /* ... */
+            if ch == 47, i + 1 < count {
+                let next = buf[i + 1]
+                if next == 47 {
+                    let start = i
+                    i += 2
+                    while i < count && buf[i] != 10 { i += 1 }
+                    storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + start, length: i - start))
+                    continue
+                }
+                if next == 42 {
+                    let start = i
+                    i += 2
+                    while i + 1 < count && !(buf[i] == 42 && buf[i + 1] == 47) { i += 1 }
+                    i = min(count, i + 2)
+                    storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + start, length: i - start))
+                    continue
+                }
+            }
+            // String or Object Key
+            if ch == 34 { // '"'
+                let start = i
+                i += 1
+                var escaped = false
+                while i < count {
+                    let c = buf[i]
+                    i += 1
+                    if escaped { escaped = false }
+                    else if c == 92 { escaped = true }
+                    else if c == 34 { break }
+                    else if c == 10 { break }
+                }
+                let tokenLen = i - start
+                // Peek past whitespace for ':' to distinguish keys from string values
+                var probe = i
+                while probe < count && (buf[probe] == 32 || buf[probe] == 9) { probe += 1 }
+                let isKey = probe < count && buf[probe] == 58 // ':'
+                let color = isKey ? palette.tag : palette.string
+                storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: base + start, length: tokenLen))
+                continue
+            }
+            // Structural brackets with depth tinting
+            if ch == 123 || ch == 91 { // '{' or '['
+                let color = bracketPalette[depth % bracketPalette.count]
+                storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: base + i, length: 1))
+                depth += 1
+                i += 1
+                continue
+            }
+            if ch == 125 || ch == 93 { // '}' or ']'
+                depth = max(0, depth - 1)
+                let color = bracketPalette[depth % bracketPalette.count]
+                storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: base + i, length: 1))
+                i += 1
+                continue
+            }
+            // Number: -?digits(.digits)?([eE][+-]?digits)?
+            if (ch >= 48 && ch <= 57) || (ch == 45 && i + 1 < count && buf[i + 1] >= 48 && buf[i + 1] <= 57) {
+                let start = i
+                i += 1
+                while i < count {
+                    let c = buf[i]
+                    if (c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69 || c == 43 || c == 45 {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                storage.addAttribute(.foregroundColor, value: palette.number, range: NSRange(location: base + start, length: i - start))
+                continue
+            }
+            // Keywords: true / false (keyword) and null (type — visually distinct!)
+            if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) {
+                let start = i
+                i += 1
+                while i < count && ((buf[i] >= 97 && buf[i] <= 122) || (buf[i] >= 65 && buf[i] <= 90) || (buf[i] >= 48 && buf[i] <= 57) || buf[i] == 95) {
+                    i += 1
+                }
+                let len = i - start
+                if len == 4, buf[start] == 116, buf[start + 1] == 114, buf[start + 2] == 117, buf[start + 3] == 101 { // true
+                    storage.addAttribute(.foregroundColor, value: palette.keyword, range: NSRange(location: base + start, length: 4))
+                } else if len == 5, buf[start] == 102, buf[start + 1] == 97, buf[start + 2] == 108, buf[start + 3] == 115, buf[start + 4] == 101 { // false
+                    storage.addAttribute(.foregroundColor, value: palette.keyword, range: NSRange(location: base + start, length: 5))
+                } else if len == 4, buf[start] == 110, buf[start + 1] == 117, buf[start + 2] == 108, buf[start + 3] == 108 { // null
+                    storage.addAttribute(.foregroundColor, value: palette.type, range: NSRange(location: base + start, length: 4))
+                }
+                continue
+            }
+            i += 1
+        }
+    }
+
+    /// Single-pass UTF-16 scanner for SQL: comments (`--`, `#`, `/* */`),
+    /// strings (`'...'` with `''` escapes), quoted identifiers (`` `...` ``, `"..."`),
+    /// parameters (`:p`, `@v`, `$1`), numbers, keywords, and built-in functions/types.
+    private static func applySQLSinglePass(
+        storage: NSTextStorage,
+        source: NSString,
+        range: NSRange,
+        palette: EditorPalette
+    ) {
+        let count = range.length
+        guard count > 0 else { return }
+        let base = range.location
+        var buf = [unichar](repeating: 0, count: count)
+        source.getCharacters(&buf, range: range)
+
+        var i = 0
+        var asciiUpperBuf = [UInt8]()
+        asciiUpperBuf.reserveCapacity(32)
+
+        while i < count {
+            let ch = buf[i]
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+                i += 1
+                continue
+            }
+            // Line comments: -- or #
+            if (ch == 45 && i + 1 < count && buf[i + 1] == 45) || ch == 35 {
+                let start = i
+                while i < count && buf[i] != 10 { i += 1 }
+                storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + start, length: i - start))
+                continue
+            }
+            // Block comment: /* ... */
+            if ch == 47, i + 1 < count, buf[i + 1] == 42 {
+                let start = i
+                i += 2
+                while i + 1 < count && !(buf[i] == 42 && buf[i + 1] == 47) { i += 1 }
+                i = min(count, i + 2)
+                storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + start, length: i - start))
+                continue
+            }
+            // Single-quoted SQL string ('...') with '' escape
+            if ch == 39 {
+                let start = i
+                i += 1
+                while i < count {
+                    let c = buf[i]
+                    i += 1
+                    if c == 39 {
+                        if i < count && buf[i] == 39 { i += 1 }
+                        else { break }
+                    } else if c == 92 && i < count {
+                        i += 1
+                    }
+                }
+                storage.addAttribute(.foregroundColor, value: palette.string, range: NSRange(location: base + start, length: i - start))
+                continue
+            }
+            // Quoted identifier (`...` or "...")
+            if ch == 96 || ch == 34 {
+                let quote = ch
+                let start = i
+                i += 1
+                while i < count {
+                    let c = buf[i]
+                    i += 1
+                    if c == quote {
+                        if i < count && buf[i] == quote { i += 1 }
+                        else { break }
+                    } else if c == 10 {
+                        break
+                    }
+                }
+                storage.addAttribute(.foregroundColor, value: palette.tag, range: NSRange(location: base + start, length: i - start))
+                continue
+            }
+            // Bind parameters (:name, @var, $1)
+            if (ch == 58 || ch == 64 || ch == 36), i + 1 < count {
+                let next = buf[i + 1]
+                if (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || (next >= 48 && next <= 57) || next == 95 {
+                    let start = i
+                    i += 2
+                    while i < count {
+                        let c = buf[i]
+                        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 { i += 1 }
+                        else { break }
+                    }
+                    storage.addAttribute(.foregroundColor, value: palette.tag, range: NSRange(location: base + start, length: i - start))
+                    continue
+                }
+            }
+            // Numbers
+            if ch >= 48 && ch <= 57 {
+                let start = i
+                i += 1
+                while i < count {
+                    let c = buf[i]
+                    if (c >= 48 && c <= 57) || c == 46 || c == 120 || c == 88
+                        || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                storage.addAttribute(.foregroundColor, value: palette.number, range: NSRange(location: base + start, length: i - start))
+                continue
+            }
+            // ASCII identifiers / SQL keywords & functions
+            if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 {
+                let start = i
+                asciiUpperBuf.removeAll(keepingCapacity: true)
+                while i < count {
+                    let c = buf[i]
+                    if c >= 65 && c <= 90 {
+                        asciiUpperBuf.append(UInt8(c))
+                        i += 1
+                    } else if c >= 97 && c <= 122 {
+                        asciiUpperBuf.append(UInt8(c - 32))
+                        i += 1
+                    } else if (c >= 48 && c <= 57) || c == 95 {
+                        asciiUpperBuf.append(UInt8(c))
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if asciiUpperBuf.count >= 2 && asciiUpperBuf.count <= 24 {
+                    let upper = String(decoding: asciiUpperBuf, as: UTF8.self)
+                    if SQLKeywords.keywords.contains(upper) {
+                        storage.addAttribute(.foregroundColor, value: palette.keyword, range: NSRange(location: base + start, length: i - start))
+                    } else if SQLKeywords.functionsAndTypes.contains(upper) {
+                        storage.addAttribute(.foregroundColor, value: palette.type, range: NSRange(location: base + start, length: i - start))
+                    }
+                }
+                continue
+            }
+            i += 1
+        }
+    }
+
+    /// Single-pass line-oriented UTF-16 scanner for Markdown: headings, fenced
+    /// code blocks, blockquotes, horizontal rules, list markers, inline code,
+    /// bold, strikethrough, and links/images with zero regex passes.
+    private static func applyMarkdownSinglePass(
+        storage: NSTextStorage,
+        source: NSString,
+        range: NSRange,
+        palette: EditorPalette
+    ) {
+        let count = range.length
+        guard count > 0 else { return }
+        let base = range.location
+        var buf = [unichar](repeating: 0, count: count)
+        source.getCharacters(&buf, range: range)
+
+        var inFence = false
+        var fenceChar: unichar = 0
+        var i = 0
+
+        while i < count {
+            let lineStart = i
+            while i < count && buf[i] != 10 { i += 1 }
+            let lineEnd = i
+            let nextLineStart = i < count ? i + 1 : count
+
+            // Skip leading spaces
+            var p = lineStart
+            while p < lineEnd && (buf[p] == 32 || buf[p] == 9) { p += 1 }
+
+            // Fenced code delimiter: ``` or ~~~
+            if p + 2 < lineEnd && ((buf[p] == 96 && buf[p + 1] == 96 && buf[p + 2] == 96)
+                || (buf[p] == 126 && buf[p + 1] == 126 && buf[p + 2] == 126)) {
+                let ch = buf[p]
+                storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + lineStart, length: lineEnd - lineStart))
+                if !inFence { inFence = true; fenceChar = ch }
+                else if ch == fenceChar { inFence = false }
+                i = nextLineStart
+                continue
+            }
+
+            if inFence {
+                if lineEnd > lineStart {
+                    storage.addAttribute(.foregroundColor, value: palette.string, range: NSRange(location: base + lineStart, length: lineEnd - lineStart))
+                }
+                i = nextLineStart
+                continue
+            }
+
+            if p < lineEnd {
+                let first = buf[p]
+                // Headings: #..###### followed by space
+                if first == 35 {
+                    var q = p
+                    while q < lineEnd && buf[q] == 35 && (q - p) < 6 { q += 1 }
+                    if q < lineEnd && (buf[q] == 32 || buf[q] == 9) {
+                        storage.addAttribute(.foregroundColor, value: palette.keyword, range: NSRange(location: base + lineStart, length: lineEnd - lineStart))
+                        i = nextLineStart
+                        continue
+                    }
+                }
+                // Blockquote: >
+                if first == 62 {
+                    storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + lineStart, length: lineEnd - lineStart))
+                    i = nextLineStart
+                    continue
+                }
+                // Horizontal rule: --- / *** / ___
+                if (first == 45 || first == 42 || first == 95) && (lineEnd - p) >= 3 {
+                    var ruleCount = 0
+                    var allRule = true
+                    var q = p
+                    while q < lineEnd {
+                        let c = buf[q]
+                        if c == first { ruleCount += 1 }
+                        else if c != 32 && c != 9 && c != 13 { allRule = false; break }
+                        q += 1
+                    }
+                    if allRule && ruleCount >= 3 {
+                        storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + lineStart, length: lineEnd - lineStart))
+                        i = nextLineStart
+                        continue
+                    }
+                }
+                // Unordered list marker (- / * / +) and task checkbox ([ ] / [x])
+                var inlineStart = p
+                if (first == 45 || first == 42 || first == 43) && p + 1 < lineEnd && buf[p + 1] == 32 {
+                    var markerEnd = p + 1
+                    if p + 5 < lineEnd && buf[p + 2] == 91 && buf[p + 4] == 93 && buf[p + 5] == 32 {
+                        markerEnd = p + 5
+                    }
+                    storage.addAttribute(.foregroundColor, value: palette.number, range: NSRange(location: base + p, length: markerEnd - p))
+                    inlineStart = markerEnd
+                } else if first >= 48 && first <= 57 {
+                    // Ordered list marker: 1. / 1)
+                    var q = p
+                    while q < lineEnd && buf[q] >= 48 && buf[q] <= 57 { q += 1 }
+                    if q + 1 < lineEnd && (buf[q] == 46 || buf[q] == 41) && buf[q + 1] == 32 {
+                        storage.addAttribute(.foregroundColor, value: palette.number, range: NSRange(location: base + p, length: q + 1 - p))
+                        inlineStart = q + 1
+                    }
+                }
+
+                // Inline scan: `code`, **bold**, __bold__, ~~strike~~, [label](url)
+                var k = inlineStart
+                while k < lineEnd {
+                    let c = buf[k]
+                    if c == 96 { // `inline code`
+                        var end = k + 1
+                        while end < lineEnd && buf[end] != 96 { end += 1 }
+                        if end < lineEnd {
+                            end += 1
+                            storage.addAttribute(.foregroundColor, value: palette.string, range: NSRange(location: base + k, length: end - k))
+                            k = end
+                            continue
+                        }
+                    } else if (c == 42 || c == 95) && k + 1 < lineEnd && buf[k + 1] == c { // **bold** or __bold__
+                        var end = k + 2
+                        while end + 1 < lineEnd && !(buf[end] == c && buf[end + 1] == c) { end += 1 }
+                        if end + 1 < lineEnd {
+                            end += 2
+                            storage.addAttribute(.foregroundColor, value: palette.type, range: NSRange(location: base + k, length: end - k))
+                            k = end
+                            continue
+                        }
+                    } else if c == 126 && k + 1 < lineEnd && buf[k + 1] == 126 { // ~~strike~~
+                        var end = k + 2
+                        while end + 1 < lineEnd && !(buf[end] == 126 && buf[end + 1] == 126) { end += 1 }
+                        if end + 1 < lineEnd {
+                            end += 2
+                            storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: base + k, length: end - k))
+                            k = end
+                            continue
+                        }
+                    } else if c == 91 || (c == 33 && k + 1 < lineEnd && buf[k + 1] == 91) { // [text](url) or ![alt](url)
+                        let openBracket = c == 33 ? k + 1 : k
+                        var closeBracket = openBracket + 1
+                        while closeBracket < lineEnd && buf[closeBracket] != 93 { closeBracket += 1 }
+                        if closeBracket + 1 < lineEnd && buf[closeBracket + 1] == 40 {
+                            var closeParen = closeBracket + 2
+                            while closeParen < lineEnd && buf[closeParen] != 41 { closeParen += 1 }
+                            if closeParen < lineEnd {
+                                storage.addAttribute(.foregroundColor, value: palette.tag, range: NSRange(location: base + k, length: closeBracket + 1 - k))
+                                storage.addAttribute(.foregroundColor, value: palette.type, range: NSRange(location: base + closeBracket + 1, length: closeParen - closeBracket))
+                                k = closeParen + 1
+                                continue
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+
+            i = nextLineStart
+        }
     }
 
     /// Legacy entry point kept for compatibility; updates baseline typing
@@ -248,28 +679,44 @@ enum SyntaxHighlighter {
         applyTemporary(to: textView, language: language, palette: palette, characterRange: range)
     }
 
-    /// Highlights the matching delimiter by updating only the previously
-    /// highlighted pair and the new pair in `NSTextStorage`, scanning locally
-    /// from the caret for large buffers so cursor movement stays instant.
-    @discardableResult
-    static func highlightMatchingBrackets(
-        in textView: UITextView,
-        selection: NSRange,
-        palette: EditorPalette,
-        clearing previousRanges: [NSRange] = []
-    ) -> [NSRange] {
-        let storage = textView.textStorage
-        let fullRange = NSRange(location: 0, length: storage.length)
-        guard fullRange.length > 0 else { return [] }
+    struct BracketMatchResult: Equatable {
+        let openLocation: Int
+        let closeLocation: Int
+        let caretLocation: Int
+        let matchedLocation: Int
+        let openingSymbol: String
+        let closingSymbol: String
 
-        let text = storage.string as NSString
+        var ranges: [NSRange] {
+            [NSRange(location: openLocation, length: 1), NSRange(location: closeLocation, length: 1)]
+        }
+
+        var blockRange: NSRange {
+            NSRange(location: openLocation, length: max(0, closeLocation - openLocation + 1))
+        }
+    }
+
+    /// Finds the matching delimiter for `{}` / `[]` / `()` adjacent to `selection`
+    /// using bounded chunked UTF-16 scanning (up to `maxScan` code units) so
+    /// even multi-megabyte JSON and SQL buffers resolve matches in milliseconds.
+    static func findMatchingBracket(
+        in text: NSString,
+        selection: NSRange,
+        maxScan: Int = 1_000_000
+    ) -> BracketMatchResult? {
         let length = text.length
+        guard length > 0 else { return nil }
         let opening: [unichar: unichar] = [123: 125, 91: 93, 40: 41]
         let closing: [unichar: unichar] = [125: 123, 93: 91, 41: 40]
 
         var candidate: Int?
         var candidateChar: unichar = 0
-        for position in [selection.location, selection.location - 1] where position >= 0 && position < length {
+        // When selecting a single opening/closing bracket directly (length == 1)
+        // or placing the caret adjacent to a bracket, detect it immediately.
+        let probes = selection.length == 1
+            ? [selection.location]
+            : [selection.location, selection.location - 1]
+        for position in probes where position >= 0 && position < length {
             let value = text.character(at: position)
             if opening[value] != nil || closing[value] != nil {
                 candidate = position
@@ -277,43 +724,67 @@ enum SyntaxHighlighter {
                 break
             }
         }
+        guard let candidate else { return nil }
 
-        var matchPair: (NSRange, NSRange)?
-        if let candidate {
-            let matchLocation: Int?
-            if length <= 65_536 {
-                matchLocation = lexicalBracketMatch(in: text, candidate: candidate, opening: opening, closing: closing)
-            } else if let targetClose = opening[candidateChar] {
-                matchLocation = localForwardBracketMatch(
-                    in: text,
-                    from: candidate,
-                    open: candidateChar,
-                    close: targetClose,
-                    maxScan: 200_000
-                )
-            } else if let targetOpen = closing[candidateChar] {
-                matchLocation = localBackwardBracketMatch(
-                    in: text,
-                    from: candidate,
-                    open: targetOpen,
-                    close: candidateChar,
-                    maxScan: 200_000
-                )
-            } else {
-                matchLocation = nil
-            }
-
-            if let matchLocation {
-                matchPair = (
-                    NSRange(location: candidate, length: 1),
-                    NSRange(location: matchLocation, length: 1)
-                )
-            }
+        let matchLocation: Int?
+        if length <= 65_536 {
+            matchLocation = lexicalBracketMatch(in: text, candidate: candidate, opening: opening, closing: closing)
+        } else if let targetClose = opening[candidateChar] {
+            matchLocation = localForwardBracketMatch(
+                in: text,
+                from: candidate,
+                open: candidateChar,
+                close: targetClose,
+                maxScan: maxScan
+            )
+        } else if let targetOpen = closing[candidateChar] {
+            matchLocation = localBackwardBracketMatch(
+                in: text,
+                from: candidate,
+                open: targetOpen,
+                close: candidateChar,
+                maxScan: maxScan
+            )
+        } else {
+            matchLocation = nil
         }
 
+        guard let matchLocation else { return nil }
+        let openLoc = min(candidate, matchLocation)
+        let closeLoc = max(candidate, matchLocation)
+        let openChar = text.character(at: openLoc)
+        let closeChar = text.character(at: closeLoc)
+        let openSym = UnicodeScalar(openChar).map(String.init) ?? "{"
+        let closeSym = UnicodeScalar(closeChar).map(String.init) ?? "}"
+        return BracketMatchResult(
+            openLocation: openLoc,
+            closeLocation: closeLoc,
+            caretLocation: candidate,
+            matchedLocation: matchLocation,
+            openingSymbol: openSym,
+            closingSymbol: closeSym
+        )
+    }
+
+    /// Highlights the matching delimiter by updating only the previously
+    /// highlighted pair and the new pair in `NSTextStorage`, returning both
+    /// the applied ranges and full match metadata for cross-screen HUD display.
+    @discardableResult
+    static func highlightMatchingBrackets(
+        in textView: UITextView,
+        selection: NSRange,
+        palette: EditorPalette,
+        clearing previousRanges: [NSRange] = []
+    ) -> (ranges: [NSRange], match: BracketMatchResult?) {
+        let storage = textView.textStorage
+        let fullRange = NSRange(location: 0, length: storage.length)
+        guard fullRange.length > 0 else { return ([], nil) }
+
+        let match = findMatchingBracket(in: storage.string as NSString, selection: selection)
+
         // Fast path: nothing to clear and no bracket adjacent to the caret.
-        if previousRanges.isEmpty && matchPair == nil {
-            return []
+        if previousRanges.isEmpty && match == nil {
+            return ([], nil)
         }
 
         let editor = textView as? LineNumberTextView
@@ -328,22 +799,28 @@ enum SyntaxHighlighter {
             }
         }
         var applied: [NSRange] = []
-        if let (first, second) = matchPair {
-            let highlight = palette.type.withAlphaComponent(0.24)
+        if let match {
             let attrs: [NSAttributedString.Key: Any] = [
-                .backgroundColor: highlight,
+                .backgroundColor: palette.bracketMatchBackground,
                 .underlineStyle: NSUnderlineStyle.single.rawValue
             ]
-            storage.addAttributes(attrs, range: first)
-            storage.addAttributes(attrs, range: second)
-            applied = [first, second]
+            for range in match.ranges {
+                let safe = NSIntersectionRange(range, fullRange)
+                if safe.length > 0 {
+                    storage.addAttributes(attrs, range: safe)
+                    applied.append(safe)
+                }
+            }
         }
         storage.endEditing()
-        if textView.contentOffset != savedOffset {
-            textView.setContentOffset(savedOffset, animated: false)
+        if let editor {
+            editor.restoreExactContentOffset(savedOffset)
+            DispatchQueue.main.async { [weak editor] in
+                editor?.restoreExactContentOffset(savedOffset)
+                editor?.endPreservingViewport(.highlight)
+            }
         }
-        editor?.endPreservingViewport(.highlight)
-        return applied
+        return (applied, match)
     }
 
     private static func lexicalBracketMatch(

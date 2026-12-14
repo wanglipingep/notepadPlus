@@ -13,7 +13,6 @@ public enum SyntaxLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
     case xml
     case css
     case json
-    case jsonc
     case toml
     case markdown
     case shell
@@ -21,6 +20,26 @@ public enum SyntaxLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
     case yaml
 
     public var id: String { rawValue }
+
+    /// Decodes persisted language identifiers while seamlessly mapping legacy
+    /// `"jsonc"` values to `.json`.
+    public static func fromPersistedRawValue(_ raw: String?) -> SyntaxLanguage {
+        guard let raw, !raw.isEmpty else { return .plainText }
+        if raw == "jsonc" { return .json }
+        return SyntaxLanguage(rawValue: raw) ?? .plainText
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if raw == "jsonc" {
+            self = .json
+        } else if let matched = SyntaxLanguage(rawValue: raw) {
+            self = matched
+        } else {
+            self = .plainText
+        }
+    }
 
     public var displayName: String {
         switch self {
@@ -36,7 +55,6 @@ public enum SyntaxLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
         case .xml: "XML"
         case .css: "CSS"
         case .json: "JSON"
-        case .jsonc: "JSONC"
         case .toml: "TOML"
         case .markdown: "Markdown"
         case .shell: "Shell"
@@ -102,8 +120,7 @@ public enum SyntaxLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
         case "html", "htm": return .html
         case "xml", "svg", "plist": return .xml
         case "css", "scss", "sass", "less": return .css
-        case "json": return .json
-        case "jsonc": return .jsonc
+        case "json", "jsonc", "jsonl", "ndjson", "geojson": return .json
         case "toml": return .toml
         case "md", "markdown": return .markdown
         case "sh", "bash", "zsh", "fish": return .shell
@@ -111,6 +128,147 @@ public enum SyntaxLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
         case "yaml", "yml": return .yaml
         default: return .plainText
         }
+    }
+
+    /// Fast O(1) bounded content sniffer for extensionless / plain-text buffers.
+    /// Inspects at most a small UTF-8 prefix + suffix (never parsing megabytes)
+    /// so auto-detection stays sub-millisecond even on huge pasted payloads.
+    public static func detectFromContent(_ text: String) -> SyntaxLanguage? {
+        let utf8 = text.utf8
+        guard utf8.count >= 2 else { return nil }
+
+        let maxPrefix = 4_096
+        var prefix: [UInt8] = []
+        prefix.reserveCapacity(min(utf8.count, maxPrefix))
+        var count = 0
+        for byte in utf8 {
+            prefix.append(byte)
+            count += 1
+            if count >= maxPrefix { break }
+        }
+
+        // Skip UTF-8 BOM (EF BB BF)
+        var i = 0
+        if prefix.count >= 3, prefix[0] == 0xEF, prefix[1] == 0xBB, prefix[2] == 0xBF {
+            i = 3
+        }
+
+        // Skip leading whitespace and C/JSONC comments (// ... or /* ... */)
+        func skipWSAndJSONComments(_ idx: inout Int) {
+            let n = prefix.count
+            while idx < n {
+                let b = prefix[idx]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    idx += 1
+                } else if b == 0x2F, idx + 1 < n, prefix[idx + 1] == 0x2F {
+                    idx += 2
+                    while idx < n, prefix[idx] != 0x0A { idx += 1 }
+                } else if b == 0x2F, idx + 1 < n, prefix[idx + 1] == 0x2A {
+                    idx += 2
+                    while idx + 1 < n, !(prefix[idx] == 0x2A && prefix[idx + 1] == 0x2F) { idx += 1 }
+                    idx = min(n, idx + 2)
+                } else {
+                    break
+                }
+            }
+        }
+
+        // 1) JSON / JSONC structural sniff: `{ ... }` or `[ ... ]`
+        var jsonPos = i
+        skipWSAndJSONComments(&jsonPos)
+        if jsonPos < prefix.count {
+            let opener = prefix[jsonPos]
+            if opener == 0x7B || opener == 0x5B { // '{' or '['
+                let expectedCloser: UInt8 = opener == 0x7B ? 0x7D : 0x5D
+                // Inspect bounded trailing slice for matching closing delimiter.
+                var tailCloser: UInt8?
+                var tailBytes = 0
+                for byte in utf8.reversed() {
+                    tailBytes += 1
+                    if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
+                        if tailBytes >= 1_024 { break }
+                        continue
+                    }
+                    tailCloser = byte
+                    break
+                }
+                if tailCloser == expectedCloser {
+                    var inner = jsonPos + 1
+                    skipWSAndJSONComments(&inner)
+                    if inner < prefix.count {
+                        let next = prefix[inner]
+                        if opener == 0x7B {
+                            // Empty `{}` or `"key" :` object property
+                            if next == 0x7D { return .json }
+                            if next == 0x22 { // '"'
+                                var s = inner + 1
+                                var escaped = false
+                                while s < prefix.count {
+                                    let c = prefix[s]
+                                    if escaped { escaped = false }
+                                    else if c == 0x5C { escaped = true }
+                                    else if c == 0x22 { s += 1; break }
+                                    else if c == 0x0A || c == 0x0D { break }
+                                    s += 1
+                                }
+                                skipWSAndJSONComments(&s)
+                                if s < prefix.count, prefix[s] == 0x3A { // ':'
+                                    return .json
+                                }
+                            }
+                        } else {
+                            // Array: `[]`, `[{...`, `["...`, `[123`, `[true/false/null`, `[[...`
+                            if next == 0x5D || next == 0x7B || next == 0x5B || next == 0x22
+                                || (next >= 0x30 && next <= 0x39) || next == 0x2D
+                                || next == 0x74 || next == 0x66 || next == 0x6E {
+                                return .json
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) SQL statement sniff: skip whitespace and `--` / `/* */` comments
+        var sqlPos = i
+        while sqlPos < prefix.count {
+            let b = prefix[sqlPos]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                sqlPos += 1
+            } else if b == 0x2D, sqlPos + 1 < prefix.count, prefix[sqlPos + 1] == 0x2D {
+                sqlPos += 2
+                while sqlPos < prefix.count, prefix[sqlPos] != 0x0A { sqlPos += 1 }
+            } else if b == 0x2F, sqlPos + 1 < prefix.count, prefix[sqlPos + 1] == 0x2A {
+                sqlPos += 2
+                while sqlPos + 1 < prefix.count, !(prefix[sqlPos] == 0x2A && prefix[sqlPos + 1] == 0x2F) { sqlPos += 1 }
+                sqlPos = min(prefix.count, sqlPos + 2)
+            } else {
+                break
+            }
+        }
+        if sqlPos < prefix.count {
+            let headSlice = prefix[sqlPos..<min(prefix.count, sqlPos + 512)]
+            if let head = String(bytes: headSlice, encoding: .utf8) {
+                let upper = head.uppercased()
+                if (upper.hasPrefix("SELECT ") || upper.hasPrefix("SELECT\n") || upper.hasPrefix("SELECT\t"))
+                    && (upper.contains(" FROM ") || upper.contains("\nFROM ") || upper.contains("\nFROM\n") || upper.contains("\tFROM ")) {
+                    return .sql
+                }
+                for prefixToken in [
+                    "CREATE TABLE ", "CREATE OR REPLACE ", "CREATE VIEW ", "CREATE INDEX ",
+                    "CREATE UNIQUE INDEX ", "CREATE DATABASE ", "CREATE SCHEMA ",
+                    "CREATE PROCEDURE ", "CREATE FUNCTION ", "CREATE TRIGGER ",
+                    "INSERT INTO ", "DELETE FROM ", "ALTER TABLE ", "DROP TABLE ",
+                    "DROP VIEW ", "DROP INDEX ", "TRUNCATE TABLE "
+                ] {
+                    if upper.hasPrefix(prefixToken) { return .sql }
+                }
+                if upper.hasPrefix("UPDATE ") && upper.contains(" SET ") { return .sql }
+                if upper.hasPrefix("WITH ") && upper.contains(" AS (") && upper.contains("SELECT") { return .sql }
+            }
+        }
+
+        return nil
     }
 }
 
@@ -577,6 +735,10 @@ public enum TextTransformation: String, CaseIterable, Identifiable, Sendable {
     case sortLinesAscending
     case sortLinesDescending
     case removeDuplicateLines
+    case base64Encode
+    case base64Decode
+    case urlEncode
+    case urlDecode
 
     public var id: String { rawValue }
 
@@ -589,6 +751,10 @@ public enum TextTransformation: String, CaseIterable, Identifiable, Sendable {
         case .sortLinesAscending: "Sort Lines A → Z"
         case .sortLinesDescending: "Sort Lines Z → A"
         case .removeDuplicateLines: "Remove Duplicate Lines"
+        case .base64Encode: "Base64 Encode"
+        case .base64Decode: "Base64 Decode"
+        case .urlEncode: "URL Encode"
+        case .urlDecode: "URL Decode"
         }
     }
 
@@ -624,6 +790,27 @@ public enum TextTransformation: String, CaseIterable, Identifiable, Sendable {
         case .removeDuplicateLines:
             var seen = Set<String>()
             return text.components(separatedBy: "\n").filter { seen.insert($0).inserted }.joined(separator: "\n")
+        case .base64Encode:
+            return Data(text.utf8).base64EncodedString()
+        case .base64Decode:
+            var normalized = text
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            let rem = normalized.count % 4
+            if rem > 0 { normalized += String(repeating: "=", count: 4 - rem) }
+            guard let data = Data(base64Encoded: normalized, options: [.ignoreUnknownCharacters]),
+                  let decoded = String(data: data, encoding: .utf8) else {
+                return text
+            }
+            return decoded
+        case .urlEncode:
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "-._~")
+            return text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text
+        case .urlDecode:
+            let plusExpanded = text.replacingOccurrences(of: "+", with: " ")
+            return plusExpanded.removingPercentEncoding ?? text
         }
     }
 }
@@ -1777,14 +1964,63 @@ public enum LineEditingEngine {
             return TextEditingResult(text: result, selection: NSRange(location: linesRange.location, length: (transformed as NSString).length))
 
         case .removeEmptyLines:
-            let block = nsText.substring(with: linesRange)
+            let targetRange = safeSelection.length > 0 ? linesRange : fullRange
+            let block = nsText.substring(with: targetRange)
             let transformed = block.components(separatedBy: "\n")
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .joined(separator: "\n")
             guard transformed != block else { return TextEditingResult(text: text, selection: safeSelection) }
-            let result = nsText.replacingCharacters(in: linesRange, with: transformed)
-            return TextEditingResult(text: result, selection: NSRange(location: linesRange.location, length: (transformed as NSString).length))
+            let result = nsText.replacingCharacters(in: targetRange, with: transformed)
+            return TextEditingResult(
+                text: result,
+                selection: NSRange(location: targetRange.location, length: safeSelection.length > 0 ? (transformed as NSString).length : 0)
+            )
         }
+    }
+
+    /// Adds `prefix` and/or `suffix` to every line in the selection (or the
+    /// entire document when selection is empty) in a single linear pass.
+    public static func addAffixes(
+        to text: String,
+        selection: NSRange,
+        prefix: String,
+        suffix: String,
+        skipEmptyLines: Bool = true
+    ) -> TextEditingResult {
+        guard !prefix.isEmpty || !suffix.isEmpty else {
+            return TextEditingResult(text: text, selection: selection)
+        }
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        let safeSelection = NSIntersectionRange(selection, fullRange)
+        let targetRange: NSRange
+        if safeSelection.length > 0 {
+            targetRange = nsText.lineRange(for: safeSelection)
+        } else {
+            targetRange = fullRange
+        }
+        let block = nsText.substring(with: targetRange)
+        let hadTrailingNewline = block.hasSuffix("\n")
+        var lines = block.components(separatedBy: "\n")
+        if hadTrailingNewline, lines.last == "" {
+            lines.removeLast()
+        }
+        let updatedLines = lines.map { line -> String in
+            if skipEmptyLines && line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return line
+            }
+            return prefix + line + suffix
+        }
+        var transformed = updatedLines.joined(separator: "\n")
+        if hadTrailingNewline { transformed.append("\n") }
+        let result = nsText.replacingCharacters(in: targetRange, with: transformed)
+        return TextEditingResult(
+            text: result,
+            selection: NSRange(
+                location: targetRange.location,
+                length: safeSelection.length > 0 ? (transformed as NSString).length : 0
+            )
+        )
     }
 
     private static func commentPrefix(for language: SyntaxLanguage) -> String {
@@ -2335,8 +2571,9 @@ public enum LargeFilePolicy: Sendable {
         case .normal:
             return false
         case .large:
-            // JSON keeps a higher colouring budget for common data files.
-            if language == .json || language == .jsonc {
+            // JSON, Markdown and SQL use O(viewport) single-pass lexers
+            // capped at 64 KB per pass, so large files stay interactive.
+            if language == .json || language == .markdown || language == .sql {
                 return false
             }
             return true
@@ -2346,7 +2583,7 @@ public enum LargeFilePolicy: Sendable {
     }
 
     public static func disablesBracketMatch(_ tier: Tier) -> Bool {
-        tier != .normal
+        tier == .huge
     }
 
     public static func disablesJSONFolding(_ tier: Tier) -> Bool {
@@ -2390,6 +2627,16 @@ public enum FunctionListEngine: Sendable {
 
     public static func symbols(in text: String, language: SyntaxLanguage) -> [FunctionListSymbol] {
         guard !text.isEmpty else { return [] }
+        switch language {
+        case .markdown:
+            return markdownHeadings(in: text)
+        case .json:
+            return jsonTopLevelSymbols(in: text)
+        case .sql:
+            return sqlSymbols(in: text)
+        default:
+            break
+        }
         guard let regexes = compiledPatterns[language], !regexes.isEmpty else { return [] }
 
         let nsText = text as NSString
@@ -2456,5 +2703,353 @@ public enum FunctionListEngine: Sendable {
         default:
             return []
         }
+    }
+
+    /// Single-pass Markdown heading outline that skips fenced code blocks.
+    private static func markdownHeadings(in text: String, maxSymbols: Int = 600) -> [FunctionListSymbol] {
+        var result: [FunctionListSymbol] = []
+        result.reserveCapacity(64)
+        var inFence = false
+        var fenceChar: UInt8 = 0
+        var lineNumber = 1
+        var lineStartUTF16 = 0
+
+        text.withUTF8Copy { bytes in
+            let n = bytes.count
+            var i = 0
+            while i < n && result.count < maxSymbols {
+                let start = i
+                var utf16Len = 0
+                while i < n && bytes[i] != 0x0A {
+                    let b = bytes[i]
+                    if b & 0xC0 != 0x80 { utf16Len += b >= 0xF0 ? 2 : 1 }
+                    i += 1
+                }
+                let lineEnd = (i > start && bytes[i - 1] == 0x0D) ? i - 1 : i
+                // Skip leading spaces
+                var p = start
+                while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+                if p + 2 < lineEnd && ((bytes[p] == 0x60 && bytes[p + 1] == 0x60 && bytes[p + 2] == 0x60)
+                    || (bytes[p] == 0x7E && bytes[p + 1] == 0x7E && bytes[p + 2] == 0x7E)) {
+                    let ch = bytes[p]
+                    if !inFence { inFence = true; fenceChar = ch }
+                    else if ch == fenceChar { inFence = false }
+                } else if !inFence, p < lineEnd, bytes[p] == 0x23 {
+                    var level = 0
+                    var q = p
+                    while q < lineEnd && bytes[q] == 0x23 && level < 6 {
+                        level += 1
+                        q += 1
+                    }
+                    if level > 0 && q < lineEnd && (bytes[q] == 0x20 || bytes[q] == 0x09) {
+                        while q < lineEnd && (bytes[q] == 0x20 || bytes[q] == 0x09) { q += 1 }
+                        var titleEnd = lineEnd
+                        while titleEnd > q && (bytes[titleEnd - 1] == 0x20 || bytes[titleEnd - 1] == 0x23) {
+                            titleEnd -= 1
+                        }
+                        if titleEnd > q, let title = String(bytes: bytes[q..<titleEnd], encoding: .utf8) {
+                            let prefix = String(repeating: "#", count: level)
+                            result.append(FunctionListSymbol(
+                                name: title,
+                                detail: "\(prefix) \(title)",
+                                line: lineNumber,
+                                utf16Location: lineStartUTF16
+                            ))
+                        }
+                    }
+                }
+                lineStartUTF16 += utf16Len
+                if i < n && bytes[i] == 0x0A {
+                    lineStartUTF16 += 1
+                    i += 1
+                }
+                lineNumber += 1
+            }
+        }
+        return result
+    }
+
+    /// Single-pass UTF-8 scanner extracting top-level JSON object keys (capped
+    /// at `maxSymbols` so multi-megabyte payloads outline in milliseconds).
+    private static func jsonTopLevelSymbols(in text: String, maxSymbols: Int = 500) -> [FunctionListSymbol] {
+        var result: [FunctionListSymbol] = []
+        result.reserveCapacity(64)
+        text.withUTF8Copy { bytes in
+            let n = bytes.count
+            var i = 0
+            var depth = 0
+            var line = 1
+            var utf16 = 0
+            var expectingKeyAtDepth1 = false
+
+            @inline(__always) func advance(_ b: UInt8) {
+                if b == 0x0A { line += 1 }
+                if b & 0xC0 != 0x80 { utf16 += b >= 0xF0 ? 2 : 1 }
+            }
+
+            while i < n && result.count < maxSymbols {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    advance(b); i += 1; continue
+                }
+                // JSONC comments
+                if b == 0x2F, i + 1 < n {
+                    if bytes[i + 1] == 0x2F {
+                        while i < n && bytes[i] != 0x0A { advance(bytes[i]); i += 1 }
+                        continue
+                    } else if bytes[i + 1] == 0x2A {
+                        advance(bytes[i]); advance(bytes[i + 1]); i += 2
+                        while i + 1 < n && !(bytes[i] == 0x2A && bytes[i + 1] == 0x2F) {
+                            advance(bytes[i]); i += 1
+                        }
+                        if i + 1 < n { advance(bytes[i]); advance(bytes[i + 1]); i += 2 }
+                        continue
+                    }
+                }
+                if b == 0x22 { // '"'
+                    let strStartByte = i + 1
+                    let strStartUTF16 = utf16
+                    let strLine = line
+                    advance(b); i += 1
+                    var escaped = false
+                    while i < n {
+                        let c = bytes[i]
+                        advance(c); i += 1
+                        if escaped { escaped = false }
+                        else if c == 0x5C { escaped = true }
+                        else if c == 0x22 { break }
+                    }
+                    if depth == 1 && expectingKeyAtDepth1 {
+                        let keyEndByte = max(strStartByte, i - 1)
+                        // Confirm next non-whitespace byte is ':'
+                        var probe = i
+                        while probe < n && (bytes[probe] == 0x20 || bytes[probe] == 0x09 || bytes[probe] == 0x0A || bytes[probe] == 0x0D) {
+                            probe += 1
+                        }
+                        if probe < n && bytes[probe] == 0x3A {
+                            if let key = String(bytes: bytes[strStartByte..<keyEndByte], encoding: .utf8) {
+                                result.append(FunctionListSymbol(
+                                    name: key,
+                                    detail: "\"\(key)\":",
+                                    line: strLine,
+                                    utf16Location: strStartUTF16
+                                ))
+                            }
+                            expectingKeyAtDepth1 = false
+                        }
+                    }
+                    continue
+                }
+                if b == 0x7B { // '{'
+                    depth += 1
+                    if depth == 1 { expectingKeyAtDepth1 = true }
+                } else if b == 0x5B { // '['
+                    depth += 1
+                } else if b == 0x7D || b == 0x5D { // '}' or ']'
+                    depth = max(0, depth - 1)
+                    if depth == 0 { expectingKeyAtDepth1 = false }
+                } else if b == 0x2C && depth == 1 { // ','
+                    expectingKeyAtDepth1 = true
+                }
+                advance(b); i += 1
+            }
+        }
+        return result
+    }
+
+    /// Single-pass SQL DDL outline extracting tables, views, indexes, triggers,
+    /// functions, procedures and ALTER TABLE statements (zero regex backtracking).
+    private static func sqlSymbols(in text: String, maxSymbols: Int = 600) -> [FunctionListSymbol] {
+        var result: [FunctionListSymbol] = []
+        result.reserveCapacity(64)
+        var lineNumber = 1
+        var lineStartUTF16 = 0
+        var inBlockComment = false
+
+        text.withUTF8Copy { bytes in
+            let n = bytes.count
+            var i = 0
+            while i < n && result.count < maxSymbols {
+                let start = i
+                var utf16Len = 0
+                while i < n && bytes[i] != 0x0A {
+                    let b = bytes[i]
+                    if b & 0xC0 != 0x80 { utf16Len += b >= 0xF0 ? 2 : 1 }
+                    i += 1
+                }
+                let lineEnd = (i > start && bytes[i - 1] == 0x0D) ? i - 1 : i
+
+                if let lineStr = String(bytes: bytes[start..<lineEnd], encoding: .utf8) {
+                    var trimmed = lineStr.trimmingCharacters(in: .whitespaces)
+                    if inBlockComment {
+                        if let closeRange = trimmed.range(of: "*/") {
+                            inBlockComment = false
+                            trimmed = String(trimmed[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                        } else {
+                            trimmed = ""
+                        }
+                    }
+                    if trimmed.hasPrefix("/*") {
+                        if let closeRange = trimmed.range(of: "*/") {
+                            trimmed = String(trimmed[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                        } else {
+                            inBlockComment = true
+                            trimmed = ""
+                        }
+                    }
+                    if !trimmed.isEmpty && !trimmed.hasPrefix("--") && !trimmed.hasPrefix("#") {
+                        let words = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "(" || $0 == ";" })
+                        if words.count >= 3 {
+                            let w0 = words[0].uppercased()
+                            if w0 == "CREATE" || w0 == "ALTER" {
+                                var idx = 1
+                                // Skip OR REPLACE / TEMPORARY / TEMP / UNIQUE / MATERIALIZED / DEFINER=...
+                                while idx < words.count {
+                                    let wu = words[idx].uppercased()
+                                    if wu == "OR" || wu == "REPLACE" || wu == "TEMPORARY" || wu == "TEMP"
+                                        || wu == "UNIQUE" || wu == "MATERIALIZED" || wu == "GLOBAL"
+                                        || wu == "LOCAL" || wu.hasPrefix("DEFINER=") {
+                                        idx += 1
+                                    } else {
+                                        break
+                                    }
+                                }
+                                if idx < words.count {
+                                    let kind = words[idx].uppercased()
+                                    if ["TABLE", "VIEW", "INDEX", "FUNCTION", "PROCEDURE", "TRIGGER", "DATABASE", "SCHEMA"].contains(kind) {
+                                        var nameIdx = idx + 1
+                                        // Skip IF NOT EXISTS / IF EXISTS / CONCURRENTLY
+                                        while nameIdx < words.count {
+                                            let wu = words[nameIdx].uppercased()
+                                            if wu == "IF" || wu == "NOT" || wu == "EXISTS" || wu == "CONCURRENTLY" {
+                                                nameIdx += 1
+                                            } else {
+                                                break
+                                            }
+                                        }
+                                        if nameIdx < words.count {
+                                            let rawName = String(words[nameIdx])
+                                            let cleanName = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "`\"[]"))
+                                            if !cleanName.isEmpty {
+                                                result.append(FunctionListSymbol(
+                                                    name: cleanName,
+                                                    detail: "\(w0) \(kind) \(cleanName)",
+                                                    line: lineNumber,
+                                                    utf16Location: lineStartUTF16
+                                                ))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                lineStartUTF16 += utf16Len
+                if i < n && bytes[i] == 0x0A {
+                    lineStartUTF16 += 1
+                    i += 1
+                }
+                lineNumber += 1
+            }
+        }
+        return result
+    }
+}
+
+private extension String {
+    func withUTF8Copy<R>(_ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+        var copy = self
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable(body) ?? Array(utf8).withUnsafeBufferPointer(body)
+    }
+}
+
+// MARK: - Bookmark & Matching-Line Batch Operations
+
+public enum BookmarkLineOperations: Sendable {
+    /// Extracts all 1-based bookmarked lines in document order in O(N) time.
+    public static func extractBookmarkedLines(from text: String, bookmarks: Set<Int>) -> (text: String, lineCount: Int) {
+        guard !bookmarks.isEmpty else { return ("", 0) }
+        let lines = text.components(separatedBy: "\n")
+        var extracted: [String] = []
+        extracted.reserveCapacity(min(bookmarks.count, lines.count))
+        for (idx, line) in lines.enumerated() where bookmarks.contains(idx + 1) {
+            extracted.append(line)
+        }
+        return (extracted.joined(separator: "\n"), extracted.count)
+    }
+
+    /// Removes all bookmarked lines (or keeps only bookmarked lines when `keepOnlyBookmarked == true`).
+    public static func filterLines(
+        in text: String,
+        bookmarks: Set<Int>,
+        keepOnlyBookmarked: Bool
+    ) -> (text: String, removedCount: Int) {
+        let lines = text.components(separatedBy: "\n")
+        var kept: [String] = []
+        kept.reserveCapacity(lines.count)
+        var removed = 0
+        for (idx, line) in lines.enumerated() {
+            let isMarked = bookmarks.contains(idx + 1)
+            let shouldKeep = keepOnlyBookmarked ? isMarked : !isMarked
+            if shouldKeep {
+                kept.append(line)
+            } else {
+                removed += 1
+            }
+        }
+        return (kept.joined(separator: "\n"), removed)
+    }
+
+    /// Inverts 1-based bookmarks across `1...lineCount`.
+    public static func invertBookmarks(lineCount: Int, bookmarks: Set<Int>) -> Set<Int> {
+        guard lineCount > 0 else { return [] }
+        var inverted = Set<Int>()
+        inverted.reserveCapacity(max(0, lineCount - bookmarks.count))
+        for line in 1...lineCount where !bookmarks.contains(line) {
+            inverted.insert(line)
+        }
+        return inverted
+    }
+
+    /// Maps search match UTF-16 ranges to deduplicated 1-based line numbers using `LineStartIndex`.
+    public static func lineNumbers(for matchRanges: [NSRange], in text: String) -> Set<Int> {
+        guard !matchRanges.isEmpty else { return [] }
+        let index = LineStartIndex(text: text)
+        var lines = Set<Int>()
+        lines.reserveCapacity(min(matchRanges.count, index.lineCount))
+        for range in matchRanges {
+            lines.insert(index.lineNumber(atUTF16Offset: range.location))
+        }
+        return lines
+    }
+
+    /// Extracts every unique line containing at least one search match, in document order.
+    public static func extractMatchingLines(from text: String, matchRanges: [NSRange]) -> (text: String, lineCount: Int) {
+        guard !matchRanges.isEmpty else { return ("", 0) }
+        let index = LineStartIndex(text: text)
+        var orderedLines: [Int] = []
+        orderedLines.reserveCapacity(min(matchRanges.count, index.lineCount))
+        var seen = Set<Int>()
+        for range in matchRanges {
+            let line = index.lineNumber(atUTF16Offset: range.location)
+            if seen.insert(line).inserted {
+                orderedLines.append(line)
+            }
+        }
+        orderedLines.sort()
+        let nsText = text as NSString
+        var output: [String] = []
+        output.reserveCapacity(orderedLines.count)
+        for line in orderedLines {
+            let r = index.fullLineRange(atZeroBasedLine: line - 1)
+            var slice = nsText.substring(with: r)
+            if slice.hasSuffix("\n") { slice.removeLast() }
+            if slice.hasSuffix("\r") { slice.removeLast() }
+            output.append(slice)
+        }
+        return (output.joined(separator: "\n"), output.count)
     }
 }

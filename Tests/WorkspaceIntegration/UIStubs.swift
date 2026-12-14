@@ -16,6 +16,7 @@ extension Notification.Name {
     static let editorSearchRevealSelection = Self("qa.editorSearchRevealSelection")
     static let editorSearchHighlightsChanged = Self("qa.editorSearchHighlightsChanged")
     static let editorExternalContentReloaded = Self("qa.editorExternalContentReloaded")
+    static let editorTailReloaded = Self("qa.editorTailReloaded")
 }
 @MainActor
 final class ForegroundTimer {

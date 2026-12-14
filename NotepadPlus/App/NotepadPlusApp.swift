@@ -61,30 +61,41 @@ final class NotepadPlusAppDelegate: UIResponder, UIApplicationDelegate {
             children: [
                 UIAction(title: "函数列表") { _ in DesktopMenu.send(.showFunctionList) },
                 UIAction(title: "命令面板…") { _ in DesktopMenu.send(.showCommandPalette) },
-                UIAction(title: "搜索文件（全盘）…") { _ in DesktopMenu.send(.showFileSearch) },
                 UIAction(title: "文件比对…") { _ in DesktopMenu.send(.showFileCompare) },
-                UIAction(title: "搜索代码片段…") { _ in DesktopMenu.send(.showSnippets) },
-                UIAction(title: "新建代码片段…") { _ in DesktopMenu.send(.showCreateSnippet) },
-                UIAction(title: "剪贴板历史…") { _ in DesktopMenu.send(.showClipboardHistory) },
                 UIAction(title: "文档信息") { _ in DesktopMenu.send(.showDocumentInfo) },
+                UIAction(title: "切换只读保护") { _ in DesktopMenu.send(.toggleReadOnly) },
+                UIAction(title: "监控日志末尾（Tail）") { _ in DesktopMenu.send(.toggleTailMonitoring) },
                 UIMenu(title: "JSON", children: [
                     UIAction(title: "格式化 JSON（选中或全文）") { _ in DesktopMenu.send(.native(.formatJSON)) },
                     UIAction(title: "压缩 JSON（选中或全文）") { _ in DesktopMenu.send(.native(.minifyJSON)) },
+                    UIAction(title: "按键名排序 JSON") { _ in DesktopMenu.send(.native(.sortJSONKeys)) },
+                    UIAction(title: "复制当前 JSONPath") { _ in DesktopMenu.send(.native(.copyCurrentJSONPath)) },
+                    UIAction(title: "跳转到匹配括号") { _ in DesktopMenu.send(.native(.jumpToMatchingBracket)) },
+                    UIAction(title: "选中当前括号块") { _ in DesktopMenu.send(.native(.selectBracketBlock)) },
                     UIAction(title: "JSONPath 查询") { _ in DesktopMenu.send(.showJSONPath) },
                     UIAction(title: "JSON 树视图") { _ in DesktopMenu.send(.showJSONTree) },
                     UIAction(title: "JSON 工具箱") { _ in DesktopMenu.send(.showJSONTools) },
                     UIAction(title: "JSON 错误定位") { _ in DesktopMenu.send(.validateJSON) },
                 ]),
+                UIMenu(title: "SQL", children: [
+                    UIAction(title: "格式化 SQL（选中或全文）") { _ in DesktopMenu.send(.native(.formatSQL)) },
+                    UIAction(title: "压缩 SQL 为单行") { _ in DesktopMenu.send(.native(.minifySQL)) },
+                    UIAction(title: "SQL 关键字大写") { _ in DesktopMenu.send(.native(.uppercaseSQLKeywords)) },
+                    UIAction(title: "SQL 关键字小写") { _ in DesktopMenu.send(.native(.lowercaseSQLKeywords)) },
+                    UIAction(title: "校验 SQL 引号与括号") { _ in DesktopMenu.send(.native(.validateSQL)) },
+                ]),
                 UIMenu(title: "书签", children: [
                     UIAction(title: "切换书签") { _ in DesktopMenu.send(.toggleBookmark) },
                     UIAction(title: "下一个书签") { _ in DesktopMenu.send(.nextBookmark) },
                     UIAction(title: "上一个书签") { _ in DesktopMenu.send(.previousBookmark) },
+                    UIAction(title: "复制所有书签行") { _ in DesktopMenu.send(.copyBookmarkedLines) },
+                    UIAction(title: "删除所有书签行") { _ in DesktopMenu.send(.removeBookmarkedLines) },
+                    UIAction(title: "仅保留书签行") { _ in DesktopMenu.send(.removeUnbookmarkedLines) },
+                    UIAction(title: "反转书签") { _ in DesktopMenu.send(.invertBookmarks) },
+                    UIAction(title: "清除全部书签") { _ in DesktopMenu.send(.clearBookmarks) },
                     UIAction(title: "打开书签面板") { _ in DesktopMenu.send(.showBookmarksPanel) },
                 ]),
                 UIAction(title: "配置工具栏…") { _ in DesktopMenu.send(.customizeToolbar) },
-                UIAction(title: "打开辅助功能设置…") { _ in
-                    NotificationCenter.default.post(name: .openAccessibilitySettings, object: nil)
-                },
             ]
         )
         // Insert after View (显示). Fall back to before Window if needed.
@@ -121,8 +132,9 @@ private struct AppFileEditCommands: Commands {
             Button("打开文件夹工作区…") { DesktopMenu.send(.openWorkspace) }
             Button("快速打开文件…") { DesktopMenu.send(.quickOpen) }
                 .keyboardShortcut("p", modifiers: .command)
-            Button("搜索文件…") { DesktopMenu.send(.showFileSearch) }
-                .keyboardShortcut("o", modifiers: [.command, .shift])
+            Button("重新打开关闭的标签页") { DesktopMenu.send(.reopenClosedTab) }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(workspace.closedTabCount == 0)
             if workspace.recentFiles.isEmpty {
                 Button("最近使用：没有文件") {}.disabled(true)
             } else {
@@ -169,6 +181,7 @@ private struct AppFileEditCommands: Commands {
                 DesktopMenu.command("反缩进", action: .outdent, command: .editLine(.outdent), preferences: preferences)
                 Button("合并行") { DesktopMenu.send(.editLine(.joinWithNext)) }
                 Button("删除空行") { DesktopMenu.send(.editLine(.removeEmptyLines)) }
+                Button("行首/行尾批量添加…") { DesktopMenu.send(.showLineAffixSheet) }
             }
             Menu("文本转换") {
                 DesktopMenu.command("驼峰转换", action: .cycleIdentifierCase, command: .native(.cycleIdentifierCase), preferences: preferences)
@@ -194,19 +207,14 @@ private struct ViewPanelCommands: Commands {
             Button("函数列表") { DesktopMenu.send(.showFunctionList) }
             Button("书签面板") { DesktopMenu.send(.showBookmarksPanel) }
             Button("文档信息") { DesktopMenu.send(.showDocumentInfo) }
-            Button("搜索文件（全盘）…") { DesktopMenu.send(.showFileSearch) }
             Button("文件比对…") { DesktopMenu.send(.showFileCompare) }
-            Button("搜索代码片段…") { DesktopMenu.send(.showSnippets) }
-            Button("剪贴板历史…") { DesktopMenu.send(.showClipboardHistory) }
             Menu("底部面板") {
                 Button("函数列表") { DesktopMenu.send(.showFunctionList) }
                 Button("书签面板") { DesktopMenu.send(.showBookmarksPanel) }
                 Button("文档信息") { DesktopMenu.send(.showDocumentInfo) }
                 Button("在文件中查找") { DesktopMenu.send(.findInFiles) }
                 Divider()
-                Button("JSONPath 查询") { DesktopMenu.send(.showJSONPath) }
-                Button("JSON 树视图") { DesktopMenu.send(.showJSONTree) }
-                Button("JSON 工具箱") { DesktopMenu.send(.showJSONTools) }
+                Button("JSON 工具") { DesktopMenu.send(.showJSONTools) }
             }
             Divider()
             DesktopMenu.command("列模式", action: .toggleColumnMode, command: .toggleColumnMode, preferences: preferences)

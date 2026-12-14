@@ -60,9 +60,15 @@ enum BottomPanelMode: String, CaseIterable, Identifiable {
     case functionList = "Function List"
     case bookmarks = "Bookmarks"
     case statistics = "Document Info"
-    case jsonPath = "JSONPath"
-    case jsonTree = "JSON Tree"
-    case jsonTools = "JSON Tools"
+    case json = "JSON"
+
+    var id: String { rawValue }
+}
+
+enum JSONPanelTab: String, CaseIterable, Identifiable {
+    case tools = "工具与校验"
+    case path = "JSONPath"
+    case tree = "JSON 树"
 
     var id: String { rawValue }
 }
@@ -156,6 +162,8 @@ final class WorkspaceStore: ObservableObject {
     @Published var selectedGroupID: UUID?
     @Published var isBottomPanelPresented = false
     @Published var bottomPanelMode: BottomPanelMode = .search
+    @Published var jsonPanelTab: JSONPanelTab = .tools
+    @Published private(set) var closedTabCount = 0
     @Published var workspaceSearchQuery = ""
     @Published var workspaceSearchReplacement = ""
     @Published var workspaceSearchOptions = SearchOptions()
@@ -183,6 +191,14 @@ final class WorkspaceStore: ObservableObject {
     private let persistenceQueue = DispatchQueue(label: "com.notepadplus.workspace.persistence", qos: .utility)
     private var fileMonitorTimer: ForegroundTimer?
     private var isPollingFileChanges = false
+    private var tailReloadingIDs: Set<UUID> = []
+    private enum ClosedTabEntry: Equatable {
+        case hiddenDocument(UUID)
+        case closedFileURL(URL)
+    }
+    private var closedTabHistory: [ClosedTabEntry] = [] {
+        didSet { closedTabCount = closedTabHistory.count }
+    }
     private var fileSignatures: [UUID: FileSignature] = [:]
     /// Extra changes waiting while an alert is already on screen. A single
     /// `@Published` slot would otherwise drop subsequent documents.
@@ -375,6 +391,7 @@ final class WorkspaceStore: ObservableObject {
     /// Hide from the tab strip only; keep the document in 文档导航.
     func hideFromTabs(_ document: EditorDocument) {
         guard document.isOpenInTabs else { return }
+        recordClosedTab(.hiddenDocument(document.id))
         document.isOpenInTabs = false
         if activeDocumentID == document.id {
             if let next = tabDocuments.first {
@@ -385,6 +402,114 @@ final class WorkspaceStore: ObservableObject {
             }
         } else {
             persistSession()
+        }
+    }
+
+    private func recordClosedTab(_ entry: ClosedTabEntry) {
+        closedTabHistory.removeAll { $0 == entry }
+        closedTabHistory.append(entry)
+        if closedTabHistory.count > 20 {
+            closedTabHistory.removeFirst(closedTabHistory.count - 20)
+        }
+    }
+
+    func reopenLastClosedTab() {
+        while let last = closedTabHistory.popLast() {
+            switch last {
+            case .hiddenDocument(let id):
+                if let doc = documents.first(where: { $0.id == id && !$0.isOpenInTabs }) {
+                    activate(doc)
+                    return
+                }
+            case .closedFileURL(let url):
+                if FileManager.default.fileExists(atPath: url.path) {
+                    open(url: url)
+                    return
+                }
+            }
+        }
+        showNotice("没有可恢复的已关闭标签页")
+    }
+
+    func closeTabsToRight(of document: EditorDocument) {
+        let tabs = tabDocuments
+        guard let index = tabs.firstIndex(where: { $0.id == document.id }),
+              index + 1 < tabs.count else { return }
+        let candidates = tabs[(index + 1)...].filter { !$0.isPinned }
+        for candidate in candidates {
+            hideFromTabs(candidate)
+        }
+    }
+
+    func closeTabsToLeft(of document: EditorDocument) {
+        let tabs = tabDocuments
+        guard let index = tabs.firstIndex(where: { $0.id == document.id }),
+              index > 0 else { return }
+        let candidates = tabs[..<index].filter { !$0.isPinned }
+        for candidate in candidates {
+            hideFromTabs(candidate)
+        }
+    }
+
+    func toggleReadOnly(_ document: EditorDocument) {
+        if document.isReadOnly && document.isMonitoringTail {
+            document.isMonitoringTail = false
+        }
+        document.isReadOnly.toggle()
+        showNotice(document.isReadOnly
+            ? "已开启只读保护：\(document.title)"
+            : "已解除只读保护：\(document.title)")
+    }
+
+    func toggleTailMonitoring(_ document: EditorDocument) {
+        guard document.fileURL != nil else {
+            showNotice("仅本地磁盘文件支持监控日志末尾（Tail）")
+            return
+        }
+        if document.isMonitoringTail {
+            document.isMonitoringTail = false
+            showNotice("已停止日志监控（Tail）：\(document.title)")
+        } else {
+            document.isMonitoringTail = true
+            document.isReadOnly = true
+            reloadForTailMonitoring(document)
+            showNotice("已开启日志监控（Tail）：\(document.title)")
+        }
+    }
+
+    private func reloadForTailMonitoring(_ document: EditorDocument) {
+        guard let url = document.fileURL, !tailReloadingIDs.contains(document.id) else { return }
+        let docID = document.id
+        let scoped = documentSecurityScopedURLs[docID] ?? url
+        tailReloadingIDs.insert(docID)
+        autosaveTasks[docID]?.cancel()
+        autosaveTasks[docID] = nil
+
+        Task { [weak self, weak document] in
+            let outcome: Result<(EditorDocument.DecodedFile, FileSignature?), Error> = await Task.detached(priority: .utility) {
+                let granted = scoped.startAccessingSecurityScopedResource()
+                defer { if granted { scoped.stopAccessingSecurityScopedResource() } }
+                return Result {
+                    let data = try Data(contentsOf: scoped, options: [.uncached])
+                    let decoded = try EditorDocument.decode(data)
+                    let sig = Self.readFileSignature(at: scoped)
+                    return (decoded, sig)
+                }
+            }.value
+
+            guard let self else { return }
+            self.tailReloadingIDs.remove(docID)
+            guard let document, self.documentIDSet.contains(docID) else { return }
+            switch outcome {
+            case .success(let (decoded, signature)):
+                document.applyDiskMetadata(encoding: decoded.encoding, lineEnding: decoded.lineEnding)
+                document.updateFromDisk(decoded.text)
+                document.fileAccessError = nil
+                if let signature { self.fileSignatures[docID] = signature }
+                NotificationCenter.default.post(name: .editorTailReloaded, object: docID)
+            case .failure:
+                break
+            }
         }
     }
 
@@ -564,11 +689,15 @@ final class WorkspaceStore: ObservableObject {
                     return
                 }
 
+                let detectedLang = SyntaxLanguage.detect(filename: canonicalURL.lastPathComponent)
+                let finalLang = detectedLang == .plainText
+                    ? (SyntaxLanguage.detectFromContent(decoded.text) ?? .plainText)
+                    : detectedLang
                 let document = EditorDocument(
                     title: canonicalURL.lastPathComponent,
                     content: decoded.text,
                     fileURL: canonicalURL,
-                    language: SyntaxLanguage.detect(filename: canonicalURL.lastPathComponent),
+                    language: finalLang,
                     encoding: decoded.encoding,
                     lineEnding: decoded.lineEnding
                 )
@@ -682,6 +811,10 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func close(_ document: EditorDocument) {
+        closedTabHistory.removeAll { $0 == .hiddenDocument(document.id) }
+        if let url = document.fileURL {
+            recordClosedTab(.closedFileURL(url))
+        }
         autosaveTasks[document.id]?.cancel()
         recoveryPersistenceTasks[document.id]?.cancel()
         recoveryPersistenceTasks[document.id] = nil
@@ -772,6 +905,13 @@ final class WorkspaceStore: ObservableObject {
                     self.fileSignatures[docID] = current
                     continue
                 }
+                if document.isMonitoringTail {
+                    self.fileSignatures[docID] = current
+                    self.autosaveTasks[docID]?.cancel()
+                    self.autosaveTasks[docID] = nil
+                    self.reloadForTailMonitoring(document)
+                    continue
+                }
                 self.enqueueExternalFileChange(
                     ExternalFileChange(
                         id: UUID(),
@@ -858,6 +998,7 @@ final class WorkspaceStore: ObservableObject {
 
     func documentDidChange(_ document: EditorDocument) {
         guard document.fileAccessError == nil else { return }
+        document.autoDetectLanguageFromContentIfNeeded()
         // Do not autosave over a file the user has been warned is externally
         // changed — that race was discarding the other app's edits.
         if externalFileChange?.documentID == document.id
@@ -933,6 +1074,10 @@ final class WorkspaceStore: ObservableObject {
 
     func apply(_ transformation: TextTransformation, to document: EditorDocument) {
         guard document.fileAccessError == nil else { return }
+        guard !document.isReadOnly else {
+            showNotice("当前文档为只读状态，请先解锁后再编辑")
+            return
+        }
         let nsText = document.content as NSString
         let range = document.selection
         let safeRange = NSIntersectionRange(range, NSRange(location: 0, length: nsText.length))
@@ -950,11 +1095,39 @@ final class WorkspaceStore: ObservableObject {
 
     func apply(_ action: LineEditingAction, to document: EditorDocument) {
         guard document.fileAccessError == nil else { return }
+        guard !document.isReadOnly else {
+            showNotice("当前文档为只读状态，请先解锁后再编辑")
+            return
+        }
         let result = LineEditingEngine.apply(
             action,
             to: document.content,
             selection: document.selection,
             language: document.language
+        )
+        guard result.text != document.content else { return }
+        document.content = result.text
+        document.selection = result.selection
+        documentDidChange(document)
+    }
+
+    func applyLineAffixes(
+        to document: EditorDocument,
+        prefix: String,
+        suffix: String,
+        skipEmptyLines: Bool
+    ) {
+        guard document.fileAccessError == nil else { return }
+        guard !document.isReadOnly else {
+            showNotice("当前文档为只读状态，请先解锁后再编辑")
+            return
+        }
+        let result = LineEditingEngine.addAffixes(
+            to: document.content,
+            selection: document.selection,
+            prefix: prefix,
+            suffix: suffix,
+            skipEmptyLines: skipEmptyLines
         )
         guard result.text != document.content else { return }
         document.content = result.text
@@ -971,6 +1144,10 @@ final class WorkspaceStore: ObservableObject {
         overwrite: Bool
     ) {
         guard document.fileAccessError == nil else { return }
+        guard !document.isReadOnly else {
+            showNotice("当前文档为只读状态，请先解锁后再编辑")
+            return
+        }
         let result = ColumnEditingEngine.apply(
             to: document.content,
             startLine: startLine,
@@ -983,6 +1160,99 @@ final class WorkspaceStore: ObservableObject {
         document.content = result.text
         document.selection = result.selection
         documentDidChange(document)
+    }
+
+    func bookmarkedLinesText(from document: EditorDocument) -> (text: String, count: Int) {
+        guard !document.bookmarks.isEmpty else { return ("", 0) }
+        let extracted = BookmarkLineOperations.extractBookmarkedLines(
+            from: document.content,
+            bookmarks: document.bookmarks
+        )
+        return (extracted.text, extracted.lineCount)
+    }
+
+    func removeBookmarkedLines(in document: EditorDocument) {
+        guard document.fileAccessError == nil else { return }
+        guard !document.isReadOnly else {
+            showNotice("当前文档为只读状态，请先解锁后再编辑")
+            return
+        }
+        guard !document.bookmarks.isEmpty else {
+            showNotice("当前文档没有书签")
+            return
+        }
+        let result = BookmarkLineOperations.filterLines(
+            in: document.content,
+            bookmarks: document.bookmarks,
+            keepOnlyBookmarked: false
+        )
+        document.content = result.text
+        document.bookmarks.removeAll()
+        document.selection = NSRange(location: 0, length: 0)
+        documentDidChange(document)
+        showNotice("已删除 \(result.removedCount) 行书签行")
+    }
+
+    func removeUnbookmarkedLines(in document: EditorDocument) {
+        guard document.fileAccessError == nil else { return }
+        guard !document.isReadOnly else {
+            showNotice("当前文档为只读状态，请先解锁后再编辑")
+            return
+        }
+        guard !document.bookmarks.isEmpty else {
+            showNotice("当前文档没有书签")
+            return
+        }
+        let totalLines = document.lineCount
+        let result = BookmarkLineOperations.filterLines(
+            in: document.content,
+            bookmarks: document.bookmarks,
+            keepOnlyBookmarked: true
+        )
+        let keptCount = max(0, totalLines - result.removedCount)
+        document.content = result.text
+        document.bookmarks = keptCount > 0 ? Set(1...keptCount) : []
+        document.selection = NSRange(location: 0, length: 0)
+        documentDidChange(document)
+        showNotice("已保留 \(keptCount) 行书签行，删除 \(result.removedCount) 行")
+    }
+
+    func invertBookmarks(in document: EditorDocument) {
+        document.bookmarks = BookmarkLineOperations.invertBookmarks(
+            lineCount: document.lineCount,
+            bookmarks: document.bookmarks
+        )
+        persistSession()
+        showNotice("已反转书签，当前共 \(document.bookmarks.count) 处")
+    }
+
+    func clearBookmarks(in document: EditorDocument) {
+        guard !document.bookmarks.isEmpty else { return }
+        document.bookmarks.removeAll()
+        persistSession()
+        showNotice("已清除全部书签")
+    }
+
+    @discardableResult
+    func openExtractedDocument(
+        title: String,
+        content: String,
+        language: SyntaxLanguage = .plainText
+    ) -> EditorDocument {
+        let targetGroupID = documentGroups.contains(where: { $0.id == selectedGroupID })
+            ? selectedGroupID
+            : nil
+        let document = EditorDocument(
+            title: title,
+            content: content,
+            isDirty: true,
+            groupID: targetGroupID,
+            language: language
+        )
+        documents.append(document)
+        activeDocumentID = document.id
+        persistSession()
+        return document
     }
 
     @discardableResult
@@ -1111,6 +1381,12 @@ final class WorkspaceStore: ObservableObject {
 
     func showBottomPanel(_ mode: BottomPanelMode) {
         bottomPanelMode = mode
+        isBottomPanelPresented = true
+    }
+
+    func showJSONPanel(_ tab: JSONPanelTab) {
+        jsonPanelTab = tab
+        bottomPanelMode = .json
         isBottomPanelPresented = true
     }
 
@@ -1694,7 +1970,7 @@ final class WorkspaceStore: ObservableObject {
                         groupID: saved.groupID,
                         isPinned: saved.isPinned ?? false,
                         isOpenInTabs: saved.isOpenInTabs ?? true,
-                        language: SyntaxLanguage(rawValue: saved.language ?? "") ?? .plainText,
+                        language: SyntaxLanguage.fromPersistedRawValue(saved.language),
                         encoding: DocumentEncoding(rawValue: saved.encoding ?? "") ?? .utf8,
                         lineEnding: LineEnding(rawValue: saved.lineEnding ?? "") ?? .lf
                     )
@@ -1712,7 +1988,7 @@ final class WorkspaceStore: ObservableObject {
                     groupID: saved.groupID,
                     isPinned: saved.isPinned ?? false,
                     isOpenInTabs: saved.isOpenInTabs ?? true,
-                    language: SyntaxLanguage(rawValue: saved.language ?? "") ?? .plainText,
+                    language: SyntaxLanguage.fromPersistedRawValue(saved.language),
                     encoding: DocumentEncoding(rawValue: saved.encoding ?? "") ?? .utf8,
                     lineEnding: LineEnding(rawValue: saved.lineEnding ?? "") ?? .lf
                 )
@@ -1939,7 +2215,7 @@ final class WorkspaceStore: ObservableObject {
                 bookmarks: record.bookmarks,
                 groupID: documentGroups.contains(where: { $0.id == record.groupID }) ? record.groupID : nil,
                 isPinned: record.isPinned,
-                language: SyntaxLanguage(rawValue: record.language) ?? .plainText,
+                language: SyntaxLanguage.fromPersistedRawValue(record.language),
                 encoding: DocumentEncoding(rawValue: record.encoding) ?? .utf8,
                 lineEnding: LineEnding(rawValue: record.lineEnding) ?? .lf
             ))

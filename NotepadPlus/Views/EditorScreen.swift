@@ -25,7 +25,16 @@ struct EditorScreen: View {
                     preferences: preferences,
                     state: workspace.findReplaceState,
                     isPresented: $workspace.isFindBarPresented,
-                    onDocumentChange: { workspace.documentDidChange(document) }
+                    onDocumentChange: { workspace.documentDidChange(document) },
+                    onExtractLines: { extracted, count in
+                        let title = "匹配行 - \(document.title)"
+                        workspace.openExtractedDocument(
+                            title: title,
+                            content: extracted,
+                            language: document.language
+                        )
+                        workspace.showNotice("已提取 \(count) 个匹配行到新标签页")
+                    }
                 )
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -113,7 +122,7 @@ struct EditorScreen: View {
                 }
             }
 
-            EditorStatusBar(document: document, preferences: preferences, notice: workspace.notice)
+            EditorStatusBar(document: document, workspace: workspace, preferences: preferences, notice: workspace.notice)
                 .disabled(document.fileAccessError != nil)
         }
         .animation(.easeInOut(duration: 0.18), value: workspace.isFindBarPresented)
@@ -209,6 +218,7 @@ private struct EditorPane: View {
                         object: MarkdownScrollRequest(documentID: document.id, position: position))
                 } : nil,
                 isMarkdownPreviewPresented: workspace.isMarkdownPreviewPresented,
+                isReadOnly: document.isReadOnly,
                 onJSONNotice: { workspace.showNotice($0) }
             )
             .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -271,6 +281,7 @@ private struct SecondaryEditorPane: View {
                         "JSON processing failed: \(message)"
                     )
                 },
+                isReadOnly: document.isReadOnly,
                 onJSONNotice: { workspace.showNotice($0) }
             )
             }
@@ -335,12 +346,8 @@ private struct DesktopBottomPanel: View {
                 BookmarkPanel(document: document, workspace: workspace)
             case .statistics:
                 DocumentInfoPanel(document: document, preferences: workspace.preferences)
-            case .jsonPath:
-                JSONPathPanel(document: document, workspace: workspace)
-            case .jsonTree:
-                JSONTreePanel(document: document, workspace: workspace)
-            case .jsonTools:
-                JSONToolsPanel(document: document, workspace: workspace)
+            case .json:
+                JSONUnifiedPanel(document: document, workspace: workspace)
             }
         }
         .background(Color(uiColor: .secondarySystemBackground))
@@ -352,9 +359,7 @@ private struct DesktopBottomPanel: View {
         case .functionList: workspace.preferences.tr("函数列表", "Function List")
         case .bookmarks: workspace.preferences.tr("书签", "Bookmarks")
         case .statistics: workspace.preferences.tr("文档信息", "Document Info")
-        case .jsonPath: "JSONPath"
-        case .jsonTree: workspace.preferences.tr("JSON 树", "JSON Tree")
-        case .jsonTools: workspace.preferences.tr("JSON 工具", "JSON Tools")
+        case .json: "JSON"
         }
     }
 }
@@ -486,8 +491,7 @@ private struct WorkspaceSearchPanel: View {
                 Button(workspace.preferences.tr("查找全部", "Find All")) {
                     workspace.searchWorkspace()
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
+                .buttonStyle(EditorActionButtonStyle(prominent: true))
                 if workspace.isSearchingWorkspace {
                     ProgressView()
                         .controlSize(.small)
@@ -511,18 +515,18 @@ private struct WorkspaceSearchPanel: View {
                         text.substring(with: safe), options: workspace.workspaceSearchOptions
                     )
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(EditorActionButtonStyle())
                 .disabled((workspace.activeDocument?.selection.length ?? 0) == 0)
                 Button("在\(replacementScopeTitle)全部替换…") {
                     showReplaceConfirmation = true
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(EditorActionButtonStyle())
                 .disabled(workspace.workspaceSearchQuery.isEmpty)
                 .help(workspace.preferences.tr("按当前范围替换；替换前会再次确认；支持正则捕获组 $1、$2", "Replace in the selected scope; confirmation required; regex capture groups $1, $2 are supported"))
                 Button(workspace.preferences.tr("清除标记", "Clear marks")) {
                     workspace.clearSearchMarks()
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(EditorActionButtonStyle())
             }
             .padding(.horizontal, 8)
             .padding(.bottom, 8)
@@ -610,36 +614,118 @@ private struct BookmarkPanel: View {
     @ObservedObject var workspace: WorkspaceStore
 
     var body: some View {
-        if document.bookmarks.isEmpty {
-            ContentUnavailableView(
-                workspace.preferences.tr("没有书签", "No Bookmarks"),
-                systemImage: "bookmark",
-                description: Text(workspace.preferences.tr("在当前行添加书签后，可从此处快速导航。", "Toggle a bookmark on the current line to build a navigation list."))
-            )
-        } else {
-            List(document.bookmarks.sorted(), id: \.self) { line in
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
                 Button {
-                    document.goToLine(line)
+                    let result = workspace.bookmarkedLinesText(from: document)
+                    guard result.count > 0 else { return }
+                    UIPasteboard.general.string = result.text
+                    workspace.showNotice("已复制 \(result.count) 行书签内容")
                 } label: {
-                    HStack {
-                        Image(systemName: "bookmark.fill")
-                            .foregroundStyle(.green)
-                        Text(workspace.preferences.tr("第 \(line) 行", "Line \(line)"))
-                        Spacer()
-                        Text(lineSnippet(line))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    Label("复制书签行", systemImage: "doc.on.doc")
                 }
-                .buttonStyle(.plain)
+                .disabled(document.bookmarks.isEmpty)
+
+                Button {
+                    workspace.removeBookmarkedLines(in: document)
+                } label: {
+                    Label("删除书签行", systemImage: "trash")
+                }
+                .disabled(document.bookmarks.isEmpty || document.isReadOnly)
+
+                Button {
+                    workspace.removeUnbookmarkedLines(in: document)
+                } label: {
+                    Label("仅保留书签行", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .disabled(document.bookmarks.isEmpty || document.isReadOnly)
+
+                Button {
+                    workspace.invertBookmarks(in: document)
+                } label: {
+                    Label("反转书签", systemImage: "arrow.triangle.2.circlepath")
+                }
+
+                Button {
+                    workspace.clearBookmarks(in: document)
+                } label: {
+                    Label("清空", systemImage: "bookmark.slash")
+                }
+                .disabled(document.bookmarks.isEmpty)
+
+                Spacer()
+                Text("共 \(document.bookmarks.count) 处")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .listStyle(.plain)
+            .buttonStyle(EditorActionButtonStyle())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            Divider()
+
+            if document.bookmarks.isEmpty {
+                ContentUnavailableView(
+                    workspace.preferences.tr("没有书签", "No Bookmarks"),
+                    systemImage: "bookmark",
+                    description: Text(workspace.preferences.tr("在当前行添加书签（⌘F2）或在查找栏「标为书签」后，可在此快速跳转或批量复制、删除。", "Toggle a bookmark on the current line to build a navigation list."))
+                )
+            } else {
+                List(document.bookmarks.sorted(), id: \.self) { line in
+                    Button {
+                        document.goToLine(line)
+                    } label: {
+                        HStack {
+                            Image(systemName: "bookmark.fill")
+                                .foregroundStyle(.green)
+                            Text(workspace.preferences.tr("第 \(line) 行", "Line \(line)"))
+                            Spacer()
+                            Text(lineSnippet(line))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listStyle(.plain)
+            }
         }
     }
 
     private func lineSnippet(_ line: Int) -> String {
         document.lineSnippet(atLine: line)
+    }
+}
+
+private struct JSONUnifiedPanel: View {
+    @ObservedObject var document: EditorDocument
+    @ObservedObject var workspace: WorkspaceStore
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Picker("JSON 功能", selection: $workspace.jsonPanelTab) {
+                    ForEach(JSONPanelTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 300)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            Divider()
+
+            switch workspace.jsonPanelTab {
+            case .tools:
+                JSONToolsPanel(document: document, workspace: workspace)
+            case .path:
+                JSONPathPanel(document: document, workspace: workspace)
+            case .tree:
+                JSONTreePanel(document: document, workspace: workspace)
+            }
+        }
     }
 }
 
@@ -684,6 +770,8 @@ private struct JSONPathPanel: View {
     @State private var path = "$"
     @State private var results: [JSONPathMatch] = []
     @State private var error = ""
+    @State private var isQuerying = false
+    @State private var queryTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 8) {
@@ -691,7 +779,9 @@ private struct JSONPathPanel: View {
                 TextField("JSONPath，例如 $.items[*].name", text: $path)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { run() }
-                Button("查询") { run() }.buttonStyle(.borderedProminent)
+                Button(isQuerying ? "查询中…" : "查询") { run() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isQuerying)
             }.padding(.horizontal, 10).padding(.top, 8)
             if !error.isEmpty { Text(error).foregroundStyle(.red).font(.caption).padding(.horizontal, 10) }
             if results.isEmpty && error.isEmpty {
@@ -707,10 +797,33 @@ private struct JSONPathPanel: View {
                 }.listStyle(.plain)
             }
         }
+        .onDisappear { queryTask?.cancel() }
     }
     private func run() {
-        do { results = try JSONPathEngine.query(document.content, path: path); error = results.isEmpty ? "未找到匹配节点" : "" }
-        catch { results = []; self.error = error.localizedDescription }
+        queryTask?.cancel()
+        let source = document.content
+        let currentPath = path
+        let revision = document.contentRevision
+        isQuerying = true
+        error = ""
+        queryTask = Task(priority: .userInitiated) {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                Result { try JSONPathEngine.query(source, path: currentPath) }
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                isQuerying = false
+                guard document.contentRevision == revision else { return }
+                switch outcome {
+                case .success(let matches):
+                    results = matches
+                    error = matches.isEmpty ? "未找到匹配节点" : ""
+                case .failure(let err):
+                    results = []
+                    error = err.localizedDescription
+                }
+            }
+        }
     }
     private func reveal(_ match: JSONPathMatch) {
         guard let text = try? JSONSerialization.data(withJSONObject: match.value, options: [.sortedKeys]), let snippet = String(data: text, encoding: .utf8) else { return }
@@ -753,7 +866,8 @@ private struct JSONTreePanel: View {
             }
             guard !Task.isCancelled else { return }
             let parsed: JSONTreeNode? = await Task.detached(priority: .userInitiated) {
-                guard let data = source.data(using: .utf8),
+                let cleaned = JSONFormatter.stripComments(source)
+                guard let data = cleaned.data(using: .utf8),
                       let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
                 else { return nil }
                 return JSONTreeNode.make(key: "$", any: object)
@@ -804,9 +918,16 @@ private struct JSONToolsPanel: View {
                 Button("压缩") { send(.minifyJSON) }
                 Button("排序键") { send(.sortJSONKeys) }
                 Button("校验") { validate() }.disabled(isValidating)
-            }.buttonStyle(.bordered)
-            HStack { Button("转义") { transform(escape: true) }; Button("反转义") { transform(escape: false) }; Spacer() }
-            Text("格式化 / 压缩 / 排序键：有选区时只处理选区，可用 ⌘Z 撤销。")
+            }.buttonStyle(EditorActionButtonStyle())
+            HStack {
+                Button("转义") { send(.escapeJSON) }
+                Button("反转义") { send(.unescapeJSON) }
+                Button("复制路径") { send(.copyCurrentJSONPath) }
+                Button("跳转括号") { send(.jumpToMatchingBracket) }
+                Button("选中括号块") { send(.selectBracketBlock) }
+                Spacer()
+            }.buttonStyle(EditorActionButtonStyle())
+            Text("格式化 / 压缩 / 排序键 / 转义：有选区时只处理选区，支持大文件后台计算与 ⌘Z 撤销。")
                 .font(.caption2).foregroundStyle(.tertiary)
             if let issue { Button { reveal(issue) } label: { Label("第 \(issue.line) 行，列 \(issue.column)：\(issue.message)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }.buttonStyle(.plain) }
             if let notice = workspace.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
@@ -875,7 +996,6 @@ private struct JSONToolsPanel: View {
             object: SearchSelectionRequest(documentID: document.id, selection: range)
         )
     }
-    private func transform(escape: Bool) { document.content = escape ? document.content.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") : document.content.replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\"); workspace.documentDidChange(document); status = escape ? "已转义" : "已反转义" }
 }
 
 private struct MarkdownSplitDivider: View {
@@ -1026,15 +1146,26 @@ private struct MarkdownPreview: UIViewRepresentable {
         }
         let style = preferences.markdownPreviewStyle.rawValue
         let emptyMessage = preferences.tr("开始输入 Markdown 后，预览会实时显示在这里。", "Start typing Markdown to see the live preview.")
+        let useBodyUpdate = coordinator.hasLoadedContent
+        let delay: TimeInterval = !useBodyUpdate ? 0 : (source.utf8.count > 100_000 ? 0.24 : 0.10)
         let workItem = DispatchWorkItem { [weak coordinator] in
-            let html = MarkdownHTMLRenderer.render(source, theme: theme, style: style, emptyMessage: emptyMessage)
-            DispatchQueue.main.async { [weak coordinator] in
-                guard let coordinator, coordinator.lastCacheKey == cacheKey else { return }
-                coordinator.apply(html: html)
+            if useBodyUpdate {
+                let bodyHTML = MarkdownHTMLRenderer.renderBody(source, emptyMessage: emptyMessage)
+                let rootClass = MarkdownHTMLRenderer.rootClassName(theme: theme, style: style)
+                DispatchQueue.main.async { [weak coordinator] in
+                    guard let coordinator, coordinator.lastCacheKey == cacheKey else { return }
+                    coordinator.applyBody(bodyHTML, className: rootClass)
+                }
+            } else {
+                let html = MarkdownHTMLRenderer.render(source, theme: theme, style: style, emptyMessage: emptyMessage)
+                DispatchQueue.main.async { [weak coordinator] in
+                    guard let coordinator, coordinator.lastCacheKey == cacheKey else { return }
+                    coordinator.apply(html: html)
+                }
             }
         }
         coordinator.renderWorkItem = workItem
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (coordinator.hasLoadedContent ? 0.12 : 0), execute: workItem)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -1044,6 +1175,7 @@ private struct MarkdownPreview: UIViewRepresentable {
         var hasLoadedContent = false
         var isLoading = false
         var pendingHTML: String?
+        var pendingBodyUpdate: (bodyHTML: String, className: String)?
         var renderWorkItem: DispatchWorkItem?
         var observers: [NSObjectProtocol] = []
 
@@ -1077,6 +1209,7 @@ private struct MarkdownPreview: UIViewRepresentable {
         func apply(html: String) {
             guard let webView else { return }
             pendingHTML = html
+            pendingBodyUpdate = nil
             guard hasLoadedContent else {
                 if !isLoading {
                     isLoading = true
@@ -1089,6 +1222,18 @@ private struct MarkdownPreview: UIViewRepresentable {
                 arguments: ["html": html, "line": position.sourceLine, "progress": position.progress], in: nil, in: .defaultClient, completionHandler: nil)
         }
 
+        func applyBody(_ bodyHTML: String, className: String) {
+            guard let webView else { return }
+            guard hasLoadedContent else {
+                pendingBodyUpdate = (bodyHTML, className)
+                return
+            }
+            let position = parent.document.markdownScrollPosition ?? MarkdownScrollPosition()
+            webView.callAsyncJavaScript("window.notepadMarkdown.updateBody(bodyHTML, className, line, progress)",
+                arguments: ["bodyHTML": bodyHTML, "className": className, "line": position.sourceLine, "progress": position.progress],
+                in: nil, in: .defaultClient, completionHandler: nil)
+        }
+
         func scroll(to position: MarkdownScrollPosition) {
             guard hasLoadedContent else { return }
             webView?.callAsyncJavaScript("window.notepadMarkdown.scrollToPosition(line, progress)",
@@ -1098,7 +1243,12 @@ private struct MarkdownPreview: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
             hasLoadedContent = true
-            if let pendingHTML { apply(html: pendingHTML) }
+            if let bodyUpdate = pendingBodyUpdate {
+                pendingBodyUpdate = nil
+                applyBody(bodyUpdate.bodyHTML, className: bodyUpdate.className)
+            } else if let pendingHTML {
+                apply(html: pendingHTML)
+            }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -1145,7 +1295,21 @@ struct DocumentTabStrip: View {
                                 onClose: { NotificationCenter.default.post(name: .requestCloseDocument, object: document) },
                                 onExit: { NotificationCenter.default.post(name: .requestExitDocument, object: document) },
                                 onTogglePin: { workspace.togglePin(document) },
+                                onToggleReadOnly: { workspace.toggleReadOnly(document) },
+                                onToggleTail: { workspace.toggleTailMonitoring(document) },
                                 onCloseOthers: { workspace.closeUnchangedDocuments(except: document) },
+                                onCloseRight: { workspace.closeTabsToRight(of: document) },
+                                onCloseLeft: { workspace.closeTabsToLeft(of: document) },
+                                onReopenClosed: workspace.closedTabCount > 0 ? { workspace.reopenLastClosedTab() } : nil,
+                                onCopyPath: {
+                                    let text = document.fileURL?.path ?? document.title
+                                    UIPasteboard.general.string = text
+                                    workspace.showNotice("已复制：\(text)")
+                                },
+                                onCopyFileName: {
+                                    UIPasteboard.general.string = document.title
+                                    workspace.showNotice("已复制文件名：\(document.title)")
+                                },
                                 onReload: { workspace.reload(document) },
                                 onRevealInFinder: { revealDocumentInFinder(document) },
                                 onDragStart: { draggedDocumentID = document.id }
@@ -1226,56 +1390,86 @@ private struct DocumentTabButton: View {
     /// Remove from tabs and 文档导航.
     let onExit: () -> Void
     let onTogglePin: () -> Void
+    let onToggleReadOnly: () -> Void
+    let onToggleTail: () -> Void
     let onCloseOthers: () -> Void
+    let onCloseRight: () -> Void
+    let onCloseLeft: () -> Void
+    let onReopenClosed: (() -> Void)?
+    let onCopyPath: () -> Void
+    let onCopyFileName: () -> Void
     let onReload: () -> Void
     let onRevealInFinder: () -> Void
     let onDragStart: () -> Void
+    @State private var isHoveringClose = false
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 6) {
-                Image(systemName: iconName)
-                    .font(.caption)
-                    .foregroundStyle(isActive ? accent : accent.opacity(0.78))
-                if chrome.isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+        HStack(spacing: 2) {
+            Button(action: onSelect) {
+                HStack(spacing: 6) {
+                    Image(systemName: iconName)
+                        .font(.caption)
+                        .foregroundStyle(isActive ? accent : accent.opacity(0.78))
+                    if chrome.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                    if chrome.isMonitoringTail {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                            .help("日志监控（Tail）运行中")
+                    } else if chrome.isReadOnly {
+                        Image(systemName: "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .help("只读保护已开启")
+                    }
+                    Text(chrome.title)
+                        .font(.system(size: preferences.tabFontSize, weight: isActive ? .semibold : .regular))
+                        .foregroundStyle(isActive ? accent : .primary)
+                        .lineLimit(1)
+                    if chrome.isDirty {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                            .accessibilityLabel(preferences.tr("已修改", "Modified"))
+                            .help(preferences.tr("文档已修改", "Document modified"))
+                    }
                 }
-                Text(chrome.title)
-                    .font(.system(size: preferences.tabFontSize, weight: isActive ? .semibold : .regular))
-                    .foregroundStyle(isActive ? accent : .primary)
-                    .lineLimit(1)
-                if chrome.isDirty {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
-                        .accessibilityLabel(preferences.tr("已修改", "Modified"))
-                        .help(preferences.tr("文档已修改", "Document modified"))
-                }
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel(preferences.tr("关闭 \(chrome.title)", "Close \(chrome.title)"))
-                .help(preferences.tr("关闭 \(chrome.title)", "Close \(chrome.title)"))
+                .padding(.leading, 10)
+                .padding(.trailing, 4)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 4)
-            .frame(height: max(36, preferences.tabFontSize + 20))
-            .background(isActive ? Color(uiColor: .systemBackground) : Color.clear)
-            .clipShape(UnevenRoundedRectangle(topLeadingRadius: 6, topTrailingRadius: 6))
-            .overlay(alignment: .bottom) {
-                if isActive {
-                    Rectangle().fill(accent).frame(height: 2)
-                }
+            .buttonStyle(.plain)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .frame(width: 20, height: 20)
+                    .background(
+                        Circle()
+                            .fill(isHoveringClose ? Color.primary.opacity(0.14) : .clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(isHoveringClose ? .primary : .secondary)
+            .onHover { isHoveringClose = $0 }
+            .padding(.trailing, 5)
+            .accessibilityLabel(preferences.tr("关闭 \(chrome.title)", "Close \(chrome.title)"))
+            .help(preferences.tr("关闭 \(chrome.title)", "Close \(chrome.title)"))
+        }
+        .frame(height: max(36, preferences.tabFontSize + 20))
+        .background(isActive ? Color(uiColor: .systemBackground) : Color.clear)
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 6, topTrailingRadius: 6))
+        .overlay(alignment: .bottom) {
+            if isActive {
+                Rectangle().fill(accent).frame(height: 2)
             }
         }
-        .buttonStyle(.plain)
         .onDrag {
             onDragStart()
             return NSItemProvider(object: NSString(string: documentID.uuidString))
@@ -1285,8 +1479,36 @@ private struct DocumentTabButton: View {
             Button(chrome.isPinned
                    ? preferences.tr("取消固定", "Unpin")
                    : preferences.tr("固定标签页", "Pin Tab"), action: onTogglePin)
-            Button(preferences.tr("关闭其他未修改标签页", "Close Other Unchanged Tabs"), action: onCloseOthers)
+            Button {
+                onToggleReadOnly()
+            } label: {
+                Label(
+                    chrome.isReadOnly ? "解除只读保护" : "设为只读保护",
+                    systemImage: chrome.isReadOnly ? "lock.open" : "lock"
+                )
+            }
             if chrome.fileURL != nil {
+                Button {
+                    onToggleTail()
+                } label: {
+                    Label(
+                        chrome.isMonitoringTail ? "停止日志监控（Tail）" : "监控日志末尾（Tail）",
+                        systemImage: chrome.isMonitoringTail ? "stop.circle" : "dot.radiowaves.left.and.right"
+                    )
+                }
+            }
+            Divider()
+            Button {
+                onCopyFileName()
+            } label: {
+                Label("复制文件名", systemImage: "doc.on.doc")
+            }
+            if chrome.fileURL != nil {
+                Button {
+                    onCopyPath()
+                } label: {
+                    Label("复制完整路径", systemImage: "link")
+                }
                 #if targetEnvironment(macCatalyst)
                 Button {
                     onRevealInFinder()
@@ -1298,6 +1520,13 @@ private struct DocumentTabButton: View {
                 }
                 #endif
                 Button(preferences.tr("从磁盘重新载入", "Reload from Disk"), action: onReload)
+            }
+            Divider()
+            Button("关闭右侧标签页", action: onCloseRight)
+            Button("关闭左侧标签页", action: onCloseLeft)
+            Button(preferences.tr("关闭其他未修改标签页", "Close Other Unchanged Tabs"), action: onCloseOthers)
+            if let onReopenClosed {
+                Button("重新打开关闭的标签页", action: onReopenClosed)
             }
             Divider()
             Button(preferences.tr("关闭", "Close"), action: onClose)
@@ -1382,8 +1611,10 @@ private struct DocumentTabDropDelegate: DropDelegate {
 
 private struct EditorStatusBar: View {
     @ObservedObject var document: EditorDocument
+    @ObservedObject var workspace: WorkspaceStore
     @ObservedObject var preferences: EditorPreferences
     var notice: String?
+    @State private var bracketMatch: EditorBracketMatchInfo?
 
     private var position: (line: Int, column: Int) {
         document.lineAndColumn(atUTF16Location: document.selection.location)
@@ -1396,6 +1627,22 @@ private struct EditorStatusBar: View {
             Text(preferences.tr("选择 \(document.selection.length)", "Sel \(document.selection.length)"))
             separator
             Text(preferences.tr("\(document.lineCount) 行", "\(document.lineCount) lines"))
+            if let bracketMatch {
+                separator
+                Button {
+                    EditorNativeActionRequest.post(.jumpToMatchingBracket, documentID: document.id, explicit: true)
+                } label: {
+                    let spanText = bracketMatch.spanLines > 0 ? "（跨 \(bracketMatch.spanLines) 行）" : ""
+                    Label(
+                        "\(bracketMatch.openingSymbol)…\(bracketMatch.closingSymbol) 匹配第 \(bracketMatch.matchedLine) 行\(spanText)",
+                        systemImage: bracketMatch.isOffscreen ? "arrow.turn.down.right" : "curlybraces"
+                    )
+                    .foregroundStyle(bracketMatch.isOffscreen ? Color.accentColor : .secondary)
+                    .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .help("点击跳转到对应的匹配括号")
+            }
             if preferences.columnMode {
                 separator
                 Label("列模式", systemImage: "rectangle.split.3x1.fill")
@@ -1410,6 +1657,32 @@ private struct EditorStatusBar: View {
                     .transition(.opacity)
             }
             Spacer()
+            Button {
+                workspace.toggleReadOnly(document)
+            } label: {
+                Label(
+                    document.isReadOnly ? "只读" : "可编辑",
+                    systemImage: document.isReadOnly ? "lock.fill" : "lock.open"
+                )
+                .foregroundStyle(document.isReadOnly ? Color.orange : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(document.isReadOnly ? "点击解除只读保护" : "点击设为只读，防止误编辑")
+            if document.fileURL != nil {
+                separator
+                Button {
+                    workspace.toggleTailMonitoring(document)
+                } label: {
+                    Label(
+                        document.isMonitoringTail ? "Tail 监控中" : "Tail",
+                        systemImage: document.isMonitoringTail ? "dot.radiowaves.left.and.right" : "eye"
+                    )
+                    .foregroundStyle(document.isMonitoringTail ? Color.green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(document.isMonitoringTail ? "点击停止日志末尾监控" : "开启日志监控（类似 tail -f，自动静默刷新并滚动到底部）")
+            }
+            separator
             Picker(preferences.tr("换行符", "Line ending"), selection: $document.lineEnding) {
                 ForEach(LineEnding.allCases) { ending in
                     Text(preferences.title(for: ending)).tag(ending)
@@ -1426,7 +1699,16 @@ private struct EditorStatusBar: View {
             .labelsHidden()
             .fixedSize()
             separator
-            Picker(preferences.tr("语言", "Language"), selection: $document.language) {
+            Picker(
+                preferences.tr("语言", "Language"),
+                selection: Binding(
+                    get: { document.language },
+                    set: { newValue in
+                        document.hasManualLanguageSelection = true
+                        document.language = newValue
+                    }
+                )
+            ) {
                 ForEach(SyntaxLanguage.allCases) { language in
                     Text(preferences.title(for: language)).tag(language)
                 }
@@ -1440,6 +1722,14 @@ private struct EditorStatusBar: View {
         .frame(height: 28)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
+        .onReceive(NotificationCenter.default.publisher(for: .editorBracketMatchChanged)) { notification in
+            guard let update = notification.object as? EditorBracketMatchUpdate,
+                  update.documentID == document.id else { return }
+            bracketMatch = update.info
+        }
+        .onChange(of: document.id) { _, _ in
+            bracketMatch = nil
+        }
     }
 
     private var separator: some View {
@@ -1452,4 +1742,6 @@ extension Notification.Name {
     static let requestCloseDocument = Notification.Name("NotepadPlus.requestCloseDocument")
     /// Fully remove the document from tabs and 文档导航.
     static let requestExitDocument = Notification.Name("NotepadPlus.requestExitDocument")
+    /// Emitted when the caret lands on or leaves a matching bracket pair.
+    static let editorBracketMatchChanged = Notification.Name("NotepadPlus.editorBracketMatchChanged")
 }

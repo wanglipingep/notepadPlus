@@ -109,6 +109,8 @@ struct CodeEditorView: UIViewRepresentable {
     var onMarkdownScroll: ((MarkdownScrollPosition) -> Void)? = nil
     /// Used by the editor context menu checkmark for Markdown preview.
     var isMarkdownPreviewPresented: Bool = false
+    /// Prevents accidental edits while still allowing select/copy/search/fold.
+    var isReadOnly: Bool = false
     /// Non-error feedback (formatted / already formatted / in progress).
     var onJSONNotice: (String) -> Void = { _ in }
 
@@ -338,6 +340,9 @@ struct CodeEditorView: UIViewRepresentable {
         if textView.showWhitespace != preferences.showWhitespace {
             textView.showWhitespace = preferences.showWhitespace
         }
+        if textView.isEditable != !isReadOnly {
+            textView.isEditable = !isReadOnly
+        }
         let utf16Length = textView.textStorage.length > 0 ? textView.textStorage.length : text.utf16.count
         let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: utf16Length)
         let targetFoldStyle = Self.foldStyle(for: language, utf16Length: utf16Length, tier: tier)
@@ -390,7 +395,7 @@ struct CodeEditorView: UIViewRepresentable {
     ) -> LineNumberTextView.CodeFoldStyle {
         let resolved = tier ?? LargeFilePolicy.tier(byteCount: 0, utf16Length: utf16Length)
         if LargeFilePolicy.disablesJSONFolding(resolved) { return .none }
-        if language == .json || language == .jsonc { return .json }
+        if language == .json { return .json }
         if BraceFolding.supports(language) { return .braces }
         return .none
     }
@@ -447,19 +452,28 @@ struct CodeEditorView: UIViewRepresentable {
         private var configuredCustomBackground: String?
         private var configuredCustomForeground: String?
         private var configuredUserInterfaceStyle: UIUserInterfaceStyle?
+        private var configuredIsReadOnly: Bool?
         private var appliedContentRevision: UInt?
         private var internalContentChangePending = false
         private var lastCommittedLocalToken: UInt = 0
         private static var globalLocalEditToken: UInt = 0
         private var bracketHighlightRanges: [NSRange] = []
+        private var lastPublishedBracketInfo: EditorBracketMatchInfo?
         private var searchHighlightRanges: [NSRange] = []
         private var appliedSearchHighlightRanges: [NSRange] = []
         private var lastSearchHighlightedRange: NSRange?
         private var currentSearchHighlightRange: NSRange?
+        private var appliedSmartHighlightRanges: [NSRange] = []
+        private var smartHighlightTerm: String?
+        private var smartHighlightWordOnly = false
+        private var smartHighlightSourceRange: NSRange?
+        private var lastSmartHighlightedRange: NSRange?
+        private var smartHighlightWorkItem: DispatchWorkItem?
         private var searchSelectionObserver: NSObjectProtocol?
         private var searchHighlightsObserver: NSObjectProtocol?
         private var searchReplacementObserver: NSObjectProtocol?
         private var externalReloadObserver: NSObjectProtocol?
+        private var tailReloadObserver: NSObjectProtocol?
         private var isApplyingSearchSelection = false
         private var forceSearchReveal = false
         private var textEditGeneration: UInt = 0
@@ -488,6 +502,7 @@ struct CodeEditorView: UIViewRepresentable {
                 || configuredCustomBackground != parent.preferences.customBackgroundHex
                 || configuredCustomForeground != parent.preferences.customForegroundHex
                 || configuredUserInterfaceStyle != textView.traitCollection.userInterfaceStyle
+                || configuredIsReadOnly != parent.isReadOnly
         }
 
         func markConfigurationApplied(for textView: UITextView) {
@@ -502,6 +517,7 @@ struct CodeEditorView: UIViewRepresentable {
             configuredCustomBackground = parent.preferences.customBackgroundHex
             configuredCustomForeground = parent.preferences.customForegroundHex
             configuredUserInterfaceStyle = textView.traitCollection.userInterfaceStyle
+            configuredIsReadOnly = parent.isReadOnly
         }
 
         func markContentApplied(_ revision: UInt) {
@@ -539,6 +555,8 @@ struct CodeEditorView: UIViewRepresentable {
             highlightWorkItem = nil
             viewportHighlightWorkItem?.cancel()
             viewportHighlightWorkItem = nil
+            smartHighlightWorkItem?.cancel()
+            smartHighlightWorkItem = nil
             viewportHighlightHoldGeneration &+= 1
             columnSelectionConversion?.cancel()
             columnSelectionConversion = nil
@@ -555,12 +573,18 @@ struct CodeEditorView: UIViewRepresentable {
             editor.contentOffsetDidChange = nil
             editor.columnTextDidChange = nil
             editor.onJSONFoldingChanged = nil
-            if !appliedSearchHighlightRanges.isEmpty || !bracketHighlightRanges.isEmpty {
+            if !appliedSearchHighlightRanges.isEmpty || !appliedSmartHighlightRanges.isEmpty || !bracketHighlightRanges.isEmpty {
                 let storage = editor.textStorage
                 let fullRange = NSRange(location: 0, length: storage.length)
                 if fullRange.length > 0 {
                     storage.beginEditing()
                     for previous in appliedSearchHighlightRanges {
+                        let safe = NSIntersectionRange(previous, fullRange)
+                        if safe.length > 0 {
+                            storage.removeAttribute(.backgroundColor, range: safe)
+                        }
+                    }
+                    for previous in appliedSmartHighlightRanges {
                         let safe = NSIntersectionRange(previous, fullRange)
                         if safe.length > 0 {
                             storage.removeAttribute(.backgroundColor, range: safe)
@@ -587,9 +611,20 @@ struct CodeEditorView: UIViewRepresentable {
             textView = nil
             lastHighlightedRange = nil
             lastSearchHighlightedRange = nil
+            lastSmartHighlightedRange = nil
+            smartHighlightTerm = nil
+            smartHighlightSourceRange = nil
             lastHighlightedContentRevision = nil
             appliedSearchHighlightRanges.removeAll()
+            appliedSmartHighlightRanges.removeAll()
             bracketHighlightRanges.removeAll()
+            if lastPublishedBracketInfo != nil, let documentID {
+                lastPublishedBracketInfo = nil
+                NotificationCenter.default.post(
+                    name: .editorBracketMatchChanged,
+                    object: EditorBracketMatchUpdate(documentID: documentID, info: nil)
+                )
+            }
         }
 
         private func removeObservers() {
@@ -600,6 +635,7 @@ struct CodeEditorView: UIViewRepresentable {
             if let searchHighlightsObserver { NotificationCenter.default.removeObserver(searchHighlightsObserver); self.searchHighlightsObserver = nil }
             if let searchReplacementObserver { NotificationCenter.default.removeObserver(searchReplacementObserver); self.searchReplacementObserver = nil }
             if let externalReloadObserver { NotificationCenter.default.removeObserver(externalReloadObserver); self.externalReloadObserver = nil }
+            if let tailReloadObserver { NotificationCenter.default.removeObserver(tailReloadObserver); self.tailReloadObserver = nil }
         }
 
         private func detachGestures(from textView: UITextView) {
@@ -623,6 +659,7 @@ struct CodeEditorView: UIViewRepresentable {
             columnSelectionConversion?.cancel()
             highlightWorkItem?.cancel()
             viewportHighlightWorkItem?.cancel()
+            smartHighlightWorkItem?.cancel()
             pendingSelectionPublish?.cancel()
             if let timer = scrollPollTimer {
                 Task { @MainActor in timer.invalidate() }
@@ -762,6 +799,35 @@ struct CodeEditorView: UIViewRepresentable {
                     editor?.endPreservingViewport(.externalReload)
                 }
             }
+            tailReloadObserver = NotificationCenter.default.addObserver(
+                forName: .editorTailReloaded,
+                object: nil,
+                queue: .main
+            ) { [weak self, weak textView] notification in
+                guard let self, let textView,
+                      let documentID = notification.object as? UUID,
+                      documentID == self.documentID
+                else { return }
+                self.internalContentChangePending = false
+                self.lastCommittedLocalToken = 0
+                self.appliedContentRevision = nil
+                let text = self.parent.text
+                let editor = textView as? LineNumberTextView
+                editor?.clearVirtualSelection(notify: false)
+                editor?.clearMultiSelections()
+                textView.text = text
+                editor?.invalidateLineNumberCache()
+                editor?.updateJSONFoldRegions()
+                self.markContentApplied(self.parent.contentRevision)
+                self.refreshHighlighting(textView, force: true)
+                let endLocation = textView.textStorage.length
+                textView.selectedRange = NSRange(location: endLocation, length: 0)
+                DispatchQueue.main.async { [weak textView] in
+                    guard let textView else { return }
+                    let maxY = max(0, textView.contentSize.height - textView.bounds.height + textView.adjustedContentInset.bottom)
+                    textView.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
+                }
+            }
             searchReplacementObserver = NotificationCenter.default.addObserver(
                 forName: .editorSearchReplaceText,
                 object: nil,
@@ -892,6 +958,10 @@ struct CodeEditorView: UIViewRepresentable {
             if !isFocused, action.worksWithoutEditorFocus {
                 textView.becomeFirstResponder()
             }
+            if parent.isReadOnly, action.mutatesBuffer {
+                parent.onJSONNotice("当前文档为只读状态，请先解锁后再编辑")
+                return
+            }
             switch action {
             case .undo: textView.undoManager?.undo()
             case .redo: textView.undoManager?.redo()
@@ -946,6 +1016,26 @@ struct CodeEditorView: UIViewRepresentable {
                 formatJSON(in: textView, range: textView.selectedRange, mode: .minified)
             case .sortJSONKeys:
                 formatJSON(in: textView, range: textView.selectedRange, mode: .sortedKeys)
+            case .escapeJSON:
+                transformJSONEscape(in: textView, range: textView.selectedRange, escape: true)
+            case .unescapeJSON:
+                transformJSONEscape(in: textView, range: textView.selectedRange, escape: false)
+            case .copyCurrentJSONPath:
+                copyCurrentJSONPath(in: textView)
+            case .jumpToMatchingBracket:
+                jumpToMatchingBracket(in: textView)
+            case .selectBracketBlock:
+                selectBracketBlock(in: textView)
+            case .formatSQL:
+                transformSQL(in: textView, range: textView.selectedRange, mode: .format)
+            case .minifySQL:
+                transformSQL(in: textView, range: textView.selectedRange, mode: .minify)
+            case .uppercaseSQLKeywords:
+                transformSQL(in: textView, range: textView.selectedRange, mode: .uppercaseKeywords)
+            case .lowercaseSQLKeywords:
+                transformSQL(in: textView, range: textView.selectedRange, mode: .lowercaseKeywords)
+            case .validateSQL:
+                validateSQL(in: textView)
             }
         }
 
@@ -1006,6 +1096,7 @@ struct CodeEditorView: UIViewRepresentable {
                 }
             }
             refreshBracketHighlight(textView)
+            scheduleSmartHighlight(for: textView)
             if !isUpdatingColumnSelection, let columnTextView = textView as? LineNumberTextView {
                 columnTextView.clearColumnSelection()
                 let linearSelection = textView.selectedRange
@@ -1080,14 +1171,10 @@ struct CodeEditorView: UIViewRepresentable {
         }
 
         private func refreshBracketHighlight(_ textView: UITextView) {
-            let isJSON = parent.language == .json || parent.language == .jsonc
             let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: textView.textStorage.length)
-            if LargeFilePolicy.disablesBracketMatch(tier), !isJSON {
+            if LargeFilePolicy.disablesBracketMatch(tier) {
                 bracketHighlightRanges.removeAll()
-                return
-            }
-            guard textView.textStorage.length < EditorPerformance.deferredProcessingUTF16Length || isJSON else {
-                bracketHighlightRanges.removeAll()
+                publishBracketMatchInfo(nil)
                 return
             }
             let palette = EditorPalette.resolve(
@@ -1096,12 +1183,110 @@ struct CodeEditorView: UIViewRepresentable {
                 customBackgroundHex: parent.preferences.customBackgroundHex,
                 customForegroundHex: parent.preferences.customForegroundHex
             )
-            bracketHighlightRanges = SyntaxHighlighter.highlightMatchingBrackets(
+            let result = SyntaxHighlighter.highlightMatchingBrackets(
                 in: textView,
                 selection: textView.selectedRange,
                 palette: palette,
                 clearing: bracketHighlightRanges
             )
+            bracketHighlightRanges = result.ranges
+            if let match = result.match, let editor = textView as? LineNumberTextView {
+                let openLine = editor.logicalLineNumber(atUTF16Offset: match.openLocation)
+                let closeLine = editor.logicalLineNumber(atUTF16Offset: match.closeLocation)
+                let matchedLine = match.matchedLocation == match.closeLocation ? closeLine : openLine
+                let spanLines = max(0, closeLine - openLine)
+                let visible = editor.visibleHighlightCharacterRange(bufferScreens: 0.0)
+                let isOffscreen = match.matchedLocation < visible.location
+                    || match.matchedLocation >= NSMaxRange(visible)
+                let info = EditorBracketMatchInfo(
+                    openingSymbol: match.openingSymbol,
+                    closingSymbol: match.closingSymbol,
+                    matchedLocation: match.matchedLocation,
+                    matchedLine: matchedLine,
+                    spanLines: spanLines,
+                    isOffscreen: isOffscreen
+                )
+                publishBracketMatchInfo(info)
+            } else {
+                publishBracketMatchInfo(nil)
+            }
+        }
+
+        private func publishBracketMatchInfo(_ info: EditorBracketMatchInfo?) {
+            guard info != lastPublishedBracketInfo, let documentID else { return }
+            lastPublishedBracketInfo = info
+            NotificationCenter.default.post(
+                name: .editorBracketMatchChanged,
+                object: EditorBracketMatchUpdate(documentID: documentID, info: info)
+            )
+        }
+
+        private func jumpToMatchingBracket(in textView: UITextView) {
+            guard let match = SyntaxHighlighter.findMatchingBracket(
+                in: textView.textStorage.string as NSString,
+                selection: textView.selectedRange
+            ) else {
+                parent.onJSONNotice("请将光标放在 { }、[ ] 或 ( ) 括号处")
+                return
+            }
+            let target = NSRange(location: match.matchedLocation, length: 1)
+            textView.selectedRange = target
+            parent.selection = target
+            if let editor = textView as? LineNumberTextView {
+                editor.revealRangeIgnoringViewportHold(target)
+                let line = editor.logicalLineNumber(atUTF16Offset: match.matchedLocation)
+                parent.onJSONNotice("已跳转到匹配括号 \(match.openingSymbol)\(match.closingSymbol)（第 \(line) 行）")
+            } else {
+                textView.scrollRangeToVisible(target)
+            }
+            refreshBracketHighlight(textView)
+        }
+
+        private func selectBracketBlock(in textView: UITextView) {
+            guard let match = SyntaxHighlighter.findMatchingBracket(
+                in: textView.textStorage.string as NSString,
+                selection: textView.selectedRange
+            ) else {
+                parent.onJSONNotice("请将光标放在 { }、[ ] 或 ( ) 括号处")
+                return
+            }
+            let block = match.blockRange
+            textView.selectedRange = block
+            parent.selection = block
+            if let editor = textView as? LineNumberTextView {
+                editor.revealRangeIgnoringViewportHold(NSRange(location: block.location, length: 0))
+            }
+            parent.onJSONNotice("已选中 \(match.openingSymbol)…\(match.closingSymbol) 括号块（\(block.length) 字符）")
+        }
+
+        private func copyCurrentJSONPath(in textView: UITextView) {
+            let source = textView.textStorage.string
+            let offset = textView.selectedRange.location
+            let compute: @Sendable () -> String? = {
+                JSONFormatter.jsonPath(in: source, atUTF16Offset: offset)
+            }
+            if (source as NSString).length < LargeFilePolicy.largeUTF16Threshold {
+                if let path = compute() {
+                    UIPasteboard.general.string = path
+                    parent.onJSONNotice("已复制 JSONPath：\(path)")
+                } else {
+                    parent.onJSONNotice("未能识别当前光标所在的 JSONPath")
+                }
+                return
+            }
+            parent.onJSONNotice("正在定位当前 JSONPath…")
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let path = compute()
+                await MainActor.run {
+                    guard let self else { return }
+                    if let path {
+                        UIPasteboard.general.string = path
+                        self.parent.onJSONNotice("已复制 JSONPath：\(path)")
+                    } else {
+                        self.parent.onJSONNotice("未能识别当前光标所在的 JSONPath")
+                    }
+                }
+            }
         }
 
         /// Both the scroll delegate and the contentOffset observer report each
@@ -1362,6 +1547,45 @@ struct CodeEditorView: UIViewRepresentable {
                 image: UIImage(systemName: "textformat"),
                 children: transformActions
             )
+            let encodingActions: [UIMenuElement] = [
+                transformationAction(
+                    .base64Encode,
+                    title: "Base64 编码",
+                    imageName: "lock.doc",
+                    range: range,
+                    textView: textView,
+                    isEnabled: true
+                ),
+                transformationAction(
+                    .base64Decode,
+                    title: "Base64 解码",
+                    imageName: "lock.open",
+                    range: range,
+                    textView: textView,
+                    isEnabled: true
+                ),
+                transformationAction(
+                    .urlEncode,
+                    title: "URL 编码",
+                    imageName: "link",
+                    range: range,
+                    textView: textView,
+                    isEnabled: true
+                ),
+                transformationAction(
+                    .urlDecode,
+                    title: "URL 解码",
+                    imageName: "link.badge.plus",
+                    range: range,
+                    textView: textView,
+                    isEnabled: true
+                )
+            ]
+            let encodingMenu = UIMenu(
+                title: "编码转换",
+                image: UIImage(systemName: "arrow.left.arrow.right.square"),
+                children: encodingActions
+            )
             let columnAction = UIAction(
                 title: parent.preferences.columnMode ? "关闭列模式" : "开启列模式",
                 image: UIImage(systemName: parent.preferences.columnMode
@@ -1378,7 +1602,7 @@ struct CodeEditorView: UIViewRepresentable {
             let commonTools = UIMenu(
                 title: "常用编辑工具",
                 options: .displayInline,
-                children: [transformMenu, columnAction]
+                children: [transformMenu, encodingMenu, columnAction]
             )
             let lineActions: [UIMenuElement] = [
                 UIAction(title: "合并行", image: UIImage(systemName: "arrow.right.and.line.vertical.and.arrow.left")) { _ in
@@ -1386,6 +1610,9 @@ struct CodeEditorView: UIViewRepresentable {
                 },
                 UIAction(title: "删除空行", image: UIImage(systemName: "line.3.horizontal.decrease")) { _ in
                     NotificationCenter.default.post(name: .desktopCommand, object: DesktopCommand.editLine(.removeEmptyLines))
+                },
+                UIAction(title: "行首/行尾批量添加…", image: UIImage(systemName: "text.insert")) { _ in
+                    NotificationCenter.default.post(name: .desktopCommand, object: DesktopCommand.showLineAffixSheet)
                 }
             ]
             let jsonPanelActions: [UIMenuElement] = [
@@ -1454,17 +1681,45 @@ struct CodeEditorView: UIViewRepresentable {
                 && range.length >= 0
                 && NSMaxRange(range) <= textLength
             let jsonRange = menuRangeIsValid ? range : textView.selectedRange
-            if parent.language == .json || parent.language == .jsonc {
+            if parent.language == .json {
                 let currentFoldLine = (textView as? LineNumberTextView)?.jsonFoldLine(containing: jsonRange)
                 let currentFoldIsCollapsed = currentFoldLine.map {
                     (textView as? LineNumberTextView)?.isJSONFoldCollapsed(at: $0) == true
                 } ?? false
+                let hasBracketAtCaret = SyntaxHighlighter.findMatchingBracket(
+                    in: textView.textStorage.string as NSString,
+                    selection: jsonRange,
+                    maxScan: 65_536
+                ) != nil
                 let jsonActions: [UIMenuElement] = [
                     UIAction(
                         title: "打开 JSON 工具箱",
                         image: UIImage(systemName: "wrench.and.screwdriver")
                     ) { _ in
                         NotificationCenter.default.post(name: .desktopCommand, object: DesktopCommand.showJSONTools)
+                    },
+                    UIAction(
+                        title: "复制当前 JSONPath",
+                        image: UIImage(systemName: "point.3.connected.trianglepath.dotted")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.copyCurrentJSONPath(in: textView)
+                    },
+                    UIAction(
+                        title: "跳转到匹配括号",
+                        image: UIImage(systemName: "arrow.left.arrow.right"),
+                        attributes: hasBracketAtCaret ? [] : [.disabled]
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.jumpToMatchingBracket(in: textView)
+                    },
+                    UIAction(
+                        title: "选中当前括号块",
+                        image: UIImage(systemName: "selection.pin.in.out"),
+                        attributes: hasBracketAtCaret ? [] : [.disabled]
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.selectBracketBlock(in: textView)
                     },
                     UIAction(
                         title: "删除当前 JSON 值",
@@ -1523,6 +1778,52 @@ struct CodeEditorView: UIViewRepresentable {
                     }
                 ]
                 children.append(UIMenu(title: "JSON 工具", image: UIImage(systemName: "curlybraces"), children: jsonActions))
+            } else if parent.language == .sql {
+                let sqlActions: [UIMenuElement] = [
+                    UIAction(
+                        title: jsonRange.length > 0 ? "格式化选中 SQL" : "格式化 SQL",
+                        image: UIImage(systemName: "cylinder.split.1x2")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.transformSQL(in: textView, range: jsonRange, mode: .format)
+                    },
+                    UIAction(
+                        title: jsonRange.length > 0 ? "压缩选中 SQL 为单行" : "压缩 SQL 为单行",
+                        image: UIImage(systemName: "arrow.down.right.and.arrow.up.left")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.transformSQL(in: textView, range: jsonRange, mode: .minify)
+                    },
+                    UIAction(
+                        title: "SQL 关键字大写",
+                        image: UIImage(systemName: "textformat.size.larger")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.transformSQL(in: textView, range: jsonRange, mode: .uppercaseKeywords)
+                    },
+                    UIAction(
+                        title: "SQL 关键字小写",
+                        image: UIImage(systemName: "textformat.size.smaller")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.transformSQL(in: textView, range: jsonRange, mode: .lowercaseKeywords)
+                    },
+                    UIAction(
+                        title: "校验 SQL 引号与括号",
+                        image: UIImage(systemName: "checkmark.shield")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.validateSQL(in: textView)
+                    },
+                    UIAction(
+                        title: "跳转到匹配括号",
+                        image: UIImage(systemName: "arrow.left.arrow.right")
+                    ) { [weak self, weak textView] _ in
+                        guard let self, let textView else { return }
+                        self.jumpToMatchingBracket(in: textView)
+                    }
+                ]
+                children.append(UIMenu(title: "SQL 工具", image: UIImage(systemName: "cylinder.split.1x2"), children: sqlActions))
             } else {
                 children.append(UIAction(
                     title: jsonRange.length > 0 ? "格式化选中 JSON" : "格式化 JSON",
@@ -1590,7 +1891,7 @@ struct CodeEditorView: UIViewRepresentable {
             // Command-A on longer buffers keeps a virtual whole-document
             // selection while the native caret stays zero-length.
             let selection = (textView as? LineNumberTextView)?.virtualSelectionRange ?? range
-            let isJSONDocument = parent.language == .json || parent.language == .jsonc
+            let isJSONDocument = parent.language == .json
             let indent = String(repeating: " ", count: min(max(parent.preferences.tabWidth, 1), 8))
             let style: JSONFormatStyle = switch mode {
             case .pretty: .pretty(indent: indent)
@@ -1695,6 +1996,248 @@ struct CodeEditorView: UIViewRepresentable {
                 }
                 parent.onJSONFormattingError(error.localizedDescription)
             }
+        }
+
+        private enum SQLTransformMode {
+            case format, minify, uppercaseKeywords, lowercaseKeywords
+
+            var undoActionName: String {
+                switch self {
+                case .format: "格式化 SQL"
+                case .minify: "压缩 SQL"
+                case .uppercaseKeywords: "SQL 关键字大写"
+                case .lowercaseKeywords: "SQL 关键字小写"
+                }
+            }
+
+            var doneMessage: String {
+                switch self {
+                case .format: "已格式化 SQL"
+                case .minify: "已压缩 SQL"
+                case .uppercaseKeywords: "已将 SQL 关键字转为大写"
+                case .lowercaseKeywords: "已将 SQL 关键字转为小写"
+                }
+            }
+
+            var unchangedMessage: String {
+                switch self {
+                case .format: "SQL 已是格式化状态，内容未改动"
+                case .minify: "SQL 已是压缩状态，内容未改动"
+                case .uppercaseKeywords, .lowercaseKeywords: "SQL 关键字未发生变化"
+                }
+            }
+
+            var progressMessage: String {
+                switch self {
+                case .format: "正在格式化 SQL…"
+                case .minify: "正在压缩 SQL…"
+                case .uppercaseKeywords, .lowercaseKeywords: "正在转换 SQL 关键字…"
+                }
+            }
+        }
+
+        private func transformSQL(
+            in textView: UITextView,
+            range: NSRange,
+            mode: SQLTransformMode
+        ) {
+            guard jsonFormatTask == nil else {
+                parent.onJSONNotice("上一次处理仍在进行，请稍候…")
+                return
+            }
+            let selection = (textView as? LineNumberTextView)?.virtualSelectionRange ?? range
+            let fullText = textView.textStorage.string
+            let nsFull = fullText as NSString
+            let targetRange = selection.length > 0
+                ? NSIntersectionRange(selection, NSRange(location: 0, length: nsFull.length))
+                : NSRange(location: 0, length: nsFull.length)
+            guard targetRange.length > 0 else { return }
+            let slice = nsFull.substring(with: targetRange)
+            let indentWidth = min(max(parent.preferences.tabWidth, 1), 8)
+            let selectsResult = selection.length > 0
+
+            let transform: @Sendable () -> String = {
+                switch mode {
+                case .format:
+                    return SQLFormatter.format(slice, indentWidth: indentWidth, uppercaseKeywords: true)
+                case .minify:
+                    return SQLFormatter.minify(slice)
+                case .uppercaseKeywords:
+                    return SQLFormatter.transformKeywords(slice, uppercase: true)
+                case .lowercaseKeywords:
+                    return SQLFormatter.transformKeywords(slice, uppercase: false)
+                }
+            }
+
+            if targetRange.length < LargeFilePolicy.largeUTF16Threshold {
+                let output = transform()
+                applyTextReplacement(
+                    output,
+                    original: slice,
+                    range: targetRange,
+                    selectsResult: selectsResult,
+                    actionName: mode.undoActionName,
+                    doneMessage: mode.doneMessage,
+                    unchangedMessage: mode.unchangedMessage,
+                    to: textView
+                )
+                return
+            }
+
+            parent.onJSONNotice(mode.progressMessage)
+            let generation = textEditGeneration
+            let revision = parent.contentRevision
+            let docID = documentID
+            jsonFormatTask = Task.detached(priority: .userInitiated) { [weak self, weak textView] in
+                let output = transform()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.jsonFormatTask = nil
+                    guard let textView,
+                          self.textEditGeneration == generation,
+                          self.parent.contentRevision == revision,
+                          self.documentID == docID
+                    else {
+                        self.parent.onJSONNotice("处理期间文档已被修改，已取消，内容未改动。")
+                        return
+                    }
+                    self.applyTextReplacement(
+                        output,
+                        original: slice,
+                        range: targetRange,
+                        selectsResult: selectsResult,
+                        actionName: mode.undoActionName,
+                        doneMessage: mode.doneMessage,
+                        unchangedMessage: mode.unchangedMessage,
+                        to: textView
+                    )
+                }
+            }
+        }
+
+        private func validateSQL(in textView: UITextView) {
+            let source = textView.textStorage.string
+            let check: @Sendable () -> SQLValidationIssue? = {
+                SQLFormatter.validateStructure(source)
+            }
+            let handle: (SQLValidationIssue?) -> Void = { [weak self, weak textView] issue in
+                guard let self, let textView else { return }
+                if let issue {
+                    let safe = NSRange(location: min(issue.utf16Location, textView.textStorage.length), length: 0)
+                    textView.selectedRange = safe
+                    self.parent.selection = safe
+                    if let editor = textView as? LineNumberTextView {
+                        editor.revealRangeIgnoringViewportHold(safe)
+                    } else {
+                        textView.scrollRangeToVisible(safe)
+                    }
+                    self.parent.onJSONNotice("SQL 校验失败（第 \(issue.line) 行，列 \(issue.column)）：\(issue.message)")
+                } else {
+                    self.parent.onJSONNotice("SQL 引号与括号校验通过")
+                }
+            }
+            if textView.textStorage.length < LargeFilePolicy.largeUTF16Threshold {
+                handle(check())
+                return
+            }
+            parent.onJSONNotice("正在校验 SQL…")
+            Task.detached(priority: .userInitiated) {
+                let issue = check()
+                await MainActor.run { handle(issue) }
+            }
+        }
+
+        private func transformJSONEscape(in textView: UITextView, range: NSRange, escape: Bool) {
+            let selection = (textView as? LineNumberTextView)?.virtualSelectionRange ?? range
+            let nsFull = textView.textStorage.string as NSString
+            let targetRange = selection.length > 0
+                ? NSIntersectionRange(selection, NSRange(location: 0, length: nsFull.length))
+                : NSRange(location: 0, length: nsFull.length)
+            guard targetRange.length > 0 else { return }
+            let slice = nsFull.substring(with: targetRange)
+            let selectsResult = selection.length > 0
+            let actionName = escape ? "转义 JSON 字符串" : "反转义 JSON 字符串"
+            let done = escape ? "已转义 JSON 字符串" : "已反转义 JSON 字符串"
+            let unchanged = "内容未发生变化"
+            let run: @Sendable () -> String = {
+                escape ? JSONFormatter.escapeString(slice) : JSONFormatter.unescapeString(slice)
+            }
+            if targetRange.length < LargeFilePolicy.largeUTF16Threshold {
+                applyTextReplacement(
+                    run(),
+                    original: slice,
+                    range: targetRange,
+                    selectsResult: selectsResult,
+                    actionName: actionName,
+                    doneMessage: done,
+                    unchangedMessage: unchanged,
+                    to: textView
+                )
+                return
+            }
+            parent.onJSONNotice(escape ? "正在转义…" : "正在反转义…")
+            let generation = textEditGeneration
+            let revision = parent.contentRevision
+            let docID = documentID
+            jsonFormatTask = Task.detached(priority: .userInitiated) { [weak self, weak textView] in
+                let output = run()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.jsonFormatTask = nil
+                    guard let textView,
+                          self.textEditGeneration == generation,
+                          self.parent.contentRevision == revision,
+                          self.documentID == docID else { return }
+                    self.applyTextReplacement(
+                        output,
+                        original: slice,
+                        range: targetRange,
+                        selectsResult: selectsResult,
+                        actionName: actionName,
+                        doneMessage: done,
+                        unchangedMessage: unchanged,
+                        to: textView
+                    )
+                }
+            }
+        }
+
+        private func applyTextReplacement(
+            _ replacement: String,
+            original: String,
+            range: NSRange,
+            selectsResult: Bool,
+            actionName: String,
+            doneMessage: String,
+            unchangedMessage: String,
+            to textView: UITextView
+        ) {
+            guard replacement != original else {
+                parent.onJSONNotice(unchangedMessage)
+                return
+            }
+            let nsLen = textView.textStorage.length
+            guard NSMaxRange(range) <= nsLen,
+                  let start = textView.position(from: textView.beginningOfDocument, offset: range.location),
+                  let end = textView.position(from: start, offset: range.length),
+                  let textRange = textView.textRange(from: start, to: end)
+            else { return }
+            if let editor = textView as? LineNumberTextView {
+                editor.clearVirtualSelection(notify: false)
+                editor.clearColumnSelection()
+                editor.clearMultiSelections()
+            }
+            let replacementLength = (replacement as NSString).length
+            if let editor = textView as? LineNumberTextView,
+               range.length + replacementLength >= LargeFilePolicy.largeReplacementUTF16Threshold,
+               editor.replaceLargeRange(range, with: replacement, selectsResult: selectsResult, actionName: actionName) {
+                // Handled without UITextView.replace
+            } else {
+                textView.replace(textRange, withText: replacement)
+                textView.selectedRange = NSRange(location: range.location, length: selectsResult ? replacementLength : 0)
+            }
+            textViewDidChange(textView)
+            parent.onJSONNotice(doneMessage)
         }
 
         private func transformationAction(
@@ -1914,7 +2457,19 @@ struct CodeEditorView: UIViewRepresentable {
             } else {
                 needsSearch = false
             }
-            guard needsSyntax || needsSearch else { return }
+            let needsSmart: Bool
+            if smartHighlightTerm != nil, searchHighlightRanges.isEmpty, currentSearchHighlightRange == nil {
+                if let covered = lastSmartHighlightedRange,
+                   covered.location <= visible.location,
+                   NSMaxRange(covered) >= NSMaxRange(visible) {
+                    needsSmart = false
+                } else {
+                    needsSmart = true
+                }
+            } else {
+                needsSmart = false
+            }
+            guard needsSyntax || needsSearch || needsSmart else { return }
 
             // Defer outside UIScrollView.setContentOffset / contentOffset.didSet
             // so NSTextStorage attribute edits never re-enter scroll updates or
@@ -1926,6 +2481,8 @@ struct CodeEditorView: UIViewRepresentable {
                 self.highlightViewportIfNeeded(editor)
                 if !self.searchHighlightRanges.isEmpty || self.currentSearchHighlightRange != nil {
                     self.applySearchHighlightsIfNeeded(editor)
+                } else if self.smartHighlightTerm != nil {
+                    self.applySmartHighlightsIfNeeded(editor)
                 }
             }
             viewportHighlightWorkItem = work
@@ -2029,6 +2586,13 @@ struct CodeEditorView: UIViewRepresentable {
             let totalLength = storage.length
             let fullRange = NSRange(location: 0, length: totalLength)
 
+            // Clear any smart highlights when search highlights take over so
+            // background colours never fight each other.
+            if (!searchHighlightRanges.isEmpty || currentSearchHighlightRange != nil),
+               !appliedSmartHighlightRanges.isEmpty {
+                clearSmartHighlights(in: textView)
+            }
+
             // Fast path: nothing painted previously and no active search highlights.
             if appliedSearchHighlightRanges.isEmpty && searchHighlightRanges.isEmpty && currentSearchHighlightRange == nil {
                 lastSearchHighlightedRange = nil
@@ -2102,6 +2666,205 @@ struct CodeEditorView: UIViewRepresentable {
                 storage.endEditing()
             }
         }
+
+        // MARK: - Smart Highlighting (Viewport-Scoped, O(viewport))
+
+        private static func isSmartHighlightWordUnit(_ unit: unichar) -> Bool {
+            if (unit >= 0x30 && unit <= 0x39)
+                || (unit >= 0x41 && unit <= 0x5A)
+                || (unit >= 0x61 && unit <= 0x7A)
+                || unit == 0x5F {
+                return true
+            }
+            // Treat CJK / non-ASCII letters as word units unless whitespace/punctuation.
+            if unit >= 0x80 {
+                if let scalar = UnicodeScalar(unit) {
+                    return !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                        && !CharacterSet.punctuationCharacters.contains(scalar)
+                        && !CharacterSet.symbols.contains(scalar)
+                }
+            }
+            return false
+        }
+
+        private func scheduleSmartHighlight(for textView: UITextView) {
+            smartHighlightWorkItem?.cancel()
+            smartHighlightWorkItem = nil
+
+            guard parent.preferences.smartHighlightEnabled,
+                  searchHighlightRanges.isEmpty,
+                  currentSearchHighlightRange == nil else {
+                if !appliedSmartHighlightRanges.isEmpty || smartHighlightTerm != nil {
+                    clearSmartHighlights(in: textView)
+                }
+                return
+            }
+
+            let selection = textView.selectedRange
+            guard selection.length >= 2, selection.length <= 128 else {
+                if !appliedSmartHighlightRanges.isEmpty || smartHighlightTerm != nil {
+                    clearSmartHighlights(in: textView)
+                }
+                return
+            }
+
+            let work = DispatchWorkItem { [weak self, weak textView] in
+                guard let self, let textView, self.textView === textView else { return }
+                self.smartHighlightWorkItem = nil
+                self.updateSmartHighlightFromSelection(in: textView)
+            }
+            smartHighlightWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: work)
+        }
+
+        private func updateSmartHighlightFromSelection(in textView: UITextView) {
+            guard parent.preferences.smartHighlightEnabled,
+                  searchHighlightRanges.isEmpty,
+                  currentSearchHighlightRange == nil else {
+                clearSmartHighlights(in: textView)
+                return
+            }
+            let storage = textView.textStorage
+            let totalLength = storage.length
+            let selection = textView.selectedRange
+            guard selection.length >= 2,
+                  selection.length <= 128,
+                  NSMaxRange(selection) <= totalLength else {
+                clearSmartHighlights(in: textView)
+                return
+            }
+
+            let nsText = storage.string as NSString
+            let candidate = nsText.substring(with: selection)
+            if candidate.contains("\n") || candidate.contains("\r") {
+                clearSmartHighlights(in: textView)
+                return
+            }
+            guard !candidate.trimmingCharacters(in: .whitespaces).isEmpty else {
+                clearSmartHighlights(in: textView)
+                return
+            }
+
+            var allWordUnits = true
+            for idx in 0..<selection.length {
+                if !Self.isSmartHighlightWordUnit(nsText.character(at: selection.location + idx)) {
+                    allWordUnits = false
+                    break
+                }
+            }
+            let leftBoundary = selection.location == 0
+                || !Self.isSmartHighlightWordUnit(nsText.character(at: selection.location - 1))
+            let rightIndex = NSMaxRange(selection)
+            let rightBoundary = rightIndex >= totalLength
+                || !Self.isSmartHighlightWordUnit(nsText.character(at: rightIndex))
+
+            smartHighlightTerm = candidate
+            smartHighlightWordOnly = allWordUnits && leftBoundary && rightBoundary
+            smartHighlightSourceRange = selection
+            applySmartHighlights(to: textView)
+        }
+
+        private func clearSmartHighlights(in textView: UITextView) {
+            smartHighlightTerm = nil
+            smartHighlightSourceRange = nil
+            lastSmartHighlightedRange = nil
+            guard !appliedSmartHighlightRanges.isEmpty else { return }
+            let storage = textView.textStorage
+            let fullRange = NSRange(location: 0, length: storage.length)
+            let editor = textView as? LineNumberTextView
+            withPreservedHighlightViewport(editor) {
+                storage.beginEditing()
+                for previous in appliedSmartHighlightRanges {
+                    let safe = NSIntersectionRange(previous, fullRange)
+                    if safe.length > 0 {
+                        storage.removeAttribute(.backgroundColor, range: safe)
+                    }
+                }
+                appliedSmartHighlightRanges.removeAll(keepingCapacity: true)
+                storage.endEditing()
+            }
+        }
+
+        private func applySmartHighlightsIfNeeded(_ editor: LineNumberTextView) {
+            guard smartHighlightTerm != nil else { return }
+            let visible = editor.visibleHighlightCharacterRange(bufferScreens: 0.25)
+            guard visible.length > 0 else { return }
+            if let covered = lastSmartHighlightedRange,
+               covered.location <= visible.location,
+               NSMaxRange(covered) >= NSMaxRange(visible) {
+                return
+            }
+            applySmartHighlights(to: editor)
+        }
+
+        private func applySmartHighlights(to textView: UITextView) {
+            guard let term = smartHighlightTerm, !term.isEmpty else {
+                clearSmartHighlights(in: textView)
+                return
+            }
+            let storage = textView.textStorage
+            let totalLength = storage.length
+            let fullRange = NSRange(location: 0, length: totalLength)
+            guard totalLength > 0 else { return }
+
+            let editor = textView as? LineNumberTextView
+            let visibleRange = editor?.visibleHighlightCharacterRange(bufferScreens: 1.0) ?? fullRange
+            let searchRange = NSIntersectionRange(visibleRange, fullRange)
+            guard searchRange.length > 0 else { return }
+
+            let nsText = storage.string as NSString
+            let wordOnly = smartHighlightWordOnly
+            let sourceRange = smartHighlightSourceRange
+            var matches: [NSRange] = []
+            matches.reserveCapacity(32)
+            let maxVisibleMatches = 160
+
+            var cursor = searchRange.location
+            let searchEnd = NSMaxRange(searchRange)
+            while cursor < searchEnd && matches.count < maxVisibleMatches {
+                let remaining = NSRange(location: cursor, length: searchEnd - cursor)
+                let found = nsText.range(of: term, options: [.literal], range: remaining)
+                if found.location == NSNotFound || found.length == 0 { break }
+                let after = NSMaxRange(found)
+                let validBoundary: Bool
+                if wordOnly {
+                    let leftOK = found.location == 0
+                        || !Self.isSmartHighlightWordUnit(nsText.character(at: found.location - 1))
+                    let rightOK = after >= totalLength
+                        || !Self.isSmartHighlightWordUnit(nsText.character(at: after))
+                    validBoundary = leftOK && rightOK
+                } else {
+                    validBoundary = true
+                }
+                if validBoundary, sourceRange != found {
+                    matches.append(found)
+                }
+                cursor = max(after, cursor + 1)
+            }
+
+            lastSmartHighlightedRange = searchRange
+            if matches.isEmpty && appliedSmartHighlightRanges.isEmpty { return }
+
+            let tint = UIColor.systemTeal.withAlphaComponent(0.24)
+            withPreservedHighlightViewport(editor) {
+                storage.beginEditing()
+                for previous in appliedSmartHighlightRanges {
+                    let safe = NSIntersectionRange(previous, fullRange)
+                    if safe.length > 0 {
+                        storage.removeAttribute(.backgroundColor, range: safe)
+                    }
+                }
+                appliedSmartHighlightRanges.removeAll(keepingCapacity: true)
+                for match in matches {
+                    let safe = NSIntersectionRange(match, fullRange)
+                    if safe.length > 0 {
+                        storage.addAttribute(.backgroundColor, value: tint, range: safe)
+                        appliedSmartHighlightRanges.append(safe)
+                    }
+                }
+                storage.endEditing()
+            }
+        }
     }
 }
 
@@ -2109,18 +2872,51 @@ enum EditorNativeAction {
     case undo, redo, cut, copy, paste, selectAll, clearColumnSelection
     case selectNextOccurrence, clearMultiSelections, cycleIdentifierCase
     case deleteJSONValue, foldCurrentJSON, foldAllJSON, unfoldAllJSON, formatJSON, minifyJSON, sortJSONKeys
+    case escapeJSON, unescapeJSON, copyCurrentJSONPath
+    case jumpToMatchingBracket, selectBracketBlock
+    case formatSQL, minifySQL, uppercaseSQLKeywords, lowercaseSQLKeywords, validateSQL
+
+    /// Commands that mutate the text buffer and must be blocked in read-only mode.
+    var mutatesBuffer: Bool {
+        switch self {
+        case .undo, .redo, .cut, .paste, .cycleIdentifierCase,
+             .deleteJSONValue, .formatJSON, .minifyJSON, .sortJSONKeys,
+             .escapeJSON, .unescapeJSON,
+             .formatSQL, .minifySQL, .uppercaseSQLKeywords, .lowercaseSQLKeywords:
+            true
+        default:
+            false
+        }
+    }
 
     /// Commands that act on the active document even when no editor has
     /// keyboard focus (menu bar, toolbar, command palette, JSON toolbox).
     var worksWithoutEditorFocus: Bool {
         switch self {
         case .deleteJSONValue, .foldCurrentJSON, .foldAllJSON, .unfoldAllJSON,
-             .formatJSON, .minifyJSON, .sortJSONKeys, .cycleIdentifierCase:
+             .formatJSON, .minifyJSON, .sortJSONKeys, .escapeJSON, .unescapeJSON,
+             .copyCurrentJSONPath, .jumpToMatchingBracket, .selectBracketBlock,
+             .formatSQL, .minifySQL, .uppercaseSQLKeywords, .lowercaseSQLKeywords,
+             .validateSQL, .cycleIdentifierCase:
             true
         default:
             false
         }
     }
+}
+
+struct EditorBracketMatchInfo: Equatable {
+    let openingSymbol: String
+    let closingSymbol: String
+    let matchedLocation: Int
+    let matchedLine: Int
+    let spanLines: Int
+    let isOffscreen: Bool
+}
+
+struct EditorBracketMatchUpdate {
+    let documentID: UUID
+    let info: EditorBracketMatchInfo?
 }
 
 /// Routing info attached to `.editorNativeAction` notifications.
@@ -2172,6 +2968,7 @@ extension Notification.Name {
     static let editorSearchHighlightsChanged = Notification.Name("NotepadPlus.editorSearchHighlightsChanged")
     static let editorSearchReplaceText = Notification.Name("NotepadPlus.editorSearchReplaceText")
     static let editorExternalContentReloaded = Notification.Name("NotepadPlus.editorExternalContentReloaded")
+    static let editorTailReloaded = Notification.Name("NotepadPlus.editorTailReloaded")
 }
 
 struct SearchReplacementRequest {
@@ -3595,7 +4392,7 @@ final class LineNumberTextView: UITextView {
         hiddenJSONLineIntervals = merged
     }
 
-    private func logicalLineNumber(atUTF16Offset offset: Int) -> Int {
+    func logicalLineNumber(atUTF16Offset offset: Int) -> Int {
         let clamped = min(max(offset, 0), textStorage.length)
         let insertion = cachedLineStarts.partitioningIndex { $0 > clamped }
         return max(1, insertion)

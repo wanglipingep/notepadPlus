@@ -5,24 +5,10 @@ struct SettingsView: View {
     @ObservedObject var preferences: EditorPreferences
     var onDismiss: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var activity = AppActivity.shared
-
-    /// Re-read whenever the app comes back from System Settings.
-    private var hasAccessibilityPermission: Bool {
-        _ = activity.isActive
-        return SystemSnippetBridge.isTrustedForAccessibility
-    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("语言") {
-                    LabeledContent("界面语言", value: "简体中文")
-                    Text("菜单、工具栏、导航栏、对话框和编辑器提示统一使用简体中文。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
                 Section("外观") {
                     Picker("主题", selection: Binding(
                         get: { preferences.appearance },
@@ -145,10 +131,19 @@ struct SettingsView: View {
                     Toggle("显示行号", isOn: $preferences.showLineNumbers)
                     Toggle("显示空白字符", isOn: $preferences.showWhitespace)
                     Toggle("自动换行", isOn: $preferences.wordWrap)
+                    Toggle("选中单词自动高亮相同词", isOn: $preferences.smartHighlightEnabled)
                     Toggle("保持列模式开启", isOn: $preferences.columnMode)
                     Text("列模式开启后直接拖动即可建立矩形选区；未开启时按住 Option 拖动也可以临时使用。选区支持输入、粘贴、剪切和删除。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    HStack {
+                        Text("行间距")
+                        Slider(value: $preferences.lineSpacing, in: 0...16, step: 1)
+                        Text("\(Int(preferences.lineSpacing)) 磅")
+                            .font(.body.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 58, alignment: .trailing)
+                    }
                     Stepper("制表符宽度：\(preferences.tabWidth)", value: $preferences.tabWidth, in: 2...8)
                     Toggle("自动保存已有文件", isOn: $preferences.autoSave)
                     Toggle("自动检查更新", isOn: $preferences.autoCheckUpdates)
@@ -165,22 +160,6 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-
-                #if targetEnvironment(macCatalyst)
-                Section("全局快捷键") {
-                    Toggle("在任意应用中按 ⌥⌘S 搜索代码片段", isOn: $preferences.globalSnippetHotKeyEnabled)
-                    if preferences.globalSnippetHotKeyEnabled, !hasAccessibilityPermission {
-                        Label("尚未获得“辅助功能”权限，快捷键暂不可用。", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                        Button("打开辅助功能设置…") {
-                            NotificationCenter.default.post(name: .openAccessibilitySettings, object: nil)
-                        }
-                    }
-                    Text("此功能需要 macOS“辅助功能”权限，用于在其他应用中监听快捷键并把代码片段粘贴回去。不开启也不影响编辑等其他功能。临时签名的安装包每次更新后，macOS 可能要求重新授权。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                #endif
             }
             .navigationTitle("偏好设置")
             .navigationBarTitleDisplayMode(.inline)

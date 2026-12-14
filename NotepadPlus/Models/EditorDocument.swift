@@ -88,6 +88,8 @@ final class EditorDocument: ObservableObject, Identifiable {
         @Published var fileAccessError: String?
         @Published var groupID: UUID?
         @Published var isOpenInTabs: Bool
+        @Published var isReadOnly: Bool
+        @Published var isMonitoringTail: Bool
 
         init(
             title: String,
@@ -97,7 +99,9 @@ final class EditorDocument: ObservableObject, Identifiable {
             fileURL: URL?,
             fileAccessError: String?,
             groupID: UUID?,
-            isOpenInTabs: Bool
+            isOpenInTabs: Bool,
+            isReadOnly: Bool = false,
+            isMonitoringTail: Bool = false
         ) {
             self.title = title
             self.isDirty = isDirty
@@ -107,6 +111,8 @@ final class EditorDocument: ObservableObject, Identifiable {
             self.fileAccessError = fileAccessError
             self.groupID = groupID
             self.isOpenInTabs = isOpenInTabs
+            self.isReadOnly = isReadOnly
+            self.isMonitoringTail = isMonitoringTail
         }
     }
 
@@ -166,6 +172,14 @@ final class EditorDocument: ObservableObject, Identifiable {
     /// When false the document stays in 文档导航 but is hidden from the tab strip.
     @Published var isOpenInTabs: Bool {
         didSet { if chrome.isOpenInTabs != isOpenInTabs { chrome.isOpenInTabs = isOpenInTabs } }
+    }
+    /// Protects the buffer from accidental edits while still allowing copy/find/fold.
+    @Published var isReadOnly: Bool {
+        didSet { if chrome.isReadOnly != isReadOnly { chrome.isReadOnly = isReadOnly } }
+    }
+    /// Live log monitoring (`tail -f`): silently reloads disk changes and scrolls to end.
+    @Published var isMonitoringTail: Bool {
+        didSet { if chrome.isMonitoringTail != isMonitoringTail { chrome.isMonitoringTail = isMonitoringTail } }
     }
     @Published var language: SyntaxLanguage {
         didSet { if chrome.language != language { chrome.language = language } }
@@ -260,6 +274,17 @@ final class EditorDocument: ObservableObject, Identifiable {
         return nsText.substring(with: clipped).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// True once the user explicitly chooses a language in the status bar so
+    /// content-based auto-detection does not override their choice.
+    var hasManualLanguageSelection = false
+
+    func autoDetectLanguageFromContentIfNeeded() {
+        guard language == .plainText, !hasManualLanguageSelection else { return }
+        if let detected = SyntaxLanguage.detectFromContent(content) {
+            language = detected
+        }
+    }
+
     init(
         id: UUID = UUID(),
         title: String,
@@ -271,11 +296,17 @@ final class EditorDocument: ObservableObject, Identifiable {
         groupID: UUID? = nil,
         isPinned: Bool = false,
         isOpenInTabs: Bool = true,
+        isReadOnly: Bool = false,
+        isMonitoringTail: Bool = false,
         language: SyntaxLanguage? = nil,
         encoding: DocumentEncoding = .utf8,
         lineEnding: LineEnding = .lf
     ) {
-        let resolvedLanguage = language ?? SyntaxLanguage.detect(filename: title)
+        var resolvedLanguage = language ?? SyntaxLanguage.detect(filename: title)
+        if resolvedLanguage == .plainText, language == nil, !content.isEmpty,
+           let sniffed = SyntaxLanguage.detectFromContent(content) {
+            resolvedLanguage = sniffed
+        }
         self.id = id
         self.chrome = ChromeState(
             title: title,
@@ -285,7 +316,9 @@ final class EditorDocument: ObservableObject, Identifiable {
             fileURL: fileURL,
             fileAccessError: nil,
             groupID: groupID,
-            isOpenInTabs: isOpenInTabs
+            isOpenInTabs: isOpenInTabs,
+            isReadOnly: isReadOnly,
+            isMonitoringTail: isMonitoringTail
         )
         self.title = title
         self.content = content
@@ -296,6 +329,8 @@ final class EditorDocument: ObservableObject, Identifiable {
         self.groupID = groupID
         self.isPinned = isPinned
         self.isOpenInTabs = isOpenInTabs
+        self.isReadOnly = isReadOnly
+        self.isMonitoringTail = isMonitoringTail
         self.language = resolvedLanguage
         self.encoding = encoding
         self.lineEnding = lineEnding
@@ -323,6 +358,7 @@ final class EditorDocument: ObservableObject, Identifiable {
         }
         isApplyingExternalChange = false
         isDirty = false
+        autoDetectLanguageFromContentIfNeeded()
     }
 
     /// Apply encoding / line-ending metadata from disk without marking dirty

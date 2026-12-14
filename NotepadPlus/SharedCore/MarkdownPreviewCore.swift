@@ -59,21 +59,36 @@ public enum MarkdownPreviewStyle: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum MarkdownHTMLRenderer {
+    static func rootClassName(
+        theme: String,
+        style: String = MarkdownPreviewStyle.github.rawValue
+    ) -> String {
+        let forcedTheme = ["light", "dark", "system"].contains(theme) ? theme : "system"
+        let knownStyles = Set(MarkdownPreviewStyle.allCases.map(\.rawValue))
+        let forcedStyle = knownStyles.contains(style) ? style : MarkdownPreviewStyle.github.rawValue
+        return "\(forcedTheme) style-\(forcedStyle)"
+    }
+
+    static func renderBody(
+        _ markdown: String,
+        emptyMessage: String
+    ) -> String {
+        markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "<div class=\"empty\"><span>◇</span><p>\(escape(emptyMessage))</p></div>"
+            : body(markdown)
+    }
+
     static func render(
         _ markdown: String,
         theme: String,
         style: String = MarkdownPreviewStyle.github.rawValue,
         emptyMessage: String
     ) -> String {
-        let content = markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "<div class=\"empty\"><span>◇</span><p>\(escape(emptyMessage))</p></div>"
-            : body(markdown)
-        let forcedTheme = ["light", "dark", "system"].contains(theme) ? theme : "system"
-        let knownStyles = Set(MarkdownPreviewStyle.allCases.map(\.rawValue))
-        let forcedStyle = knownStyles.contains(style) ? style : MarkdownPreviewStyle.github.rawValue
+        let content = renderBody(markdown, emptyMessage: emptyMessage)
+        let rootClass = rootClassName(theme: theme, style: style)
         return """
         <!doctype html>
-        <html class="\(forcedTheme) style-\(forcedStyle)">
+        <html class="\(rootClass)">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -449,31 +464,52 @@ enum MarkdownHTMLRenderer {
     }
 
     private static func inline(_ raw: String) -> String {
+        var hasBacktick = false
+        var hasBang = false
+        var hasBracket = false
+        var hasStarOrUnderscore = false
+        var hasTilde = false
+        var hasHTMLSpecial = false
+        for byte in raw.utf8 {
+            switch byte {
+            case 0x60: hasBacktick = true
+            case 0x21: hasBang = true
+            case 0x5B: hasBracket = true
+            case 0x2A, 0x5F: hasStarOrUnderscore = true
+            case 0x7E: hasTilde = true
+            case 0x26, 0x3C, 0x3E, 0x22, 0x27: hasHTMLSpecial = true
+            default: break
+            }
+        }
+        if !hasBacktick && !hasBang && !hasBracket && !hasStarOrUnderscore && !hasTilde {
+            return hasHTMLSpecial ? escape(raw) : raw
+        }
+
         var codeTokens: [String] = []
-        var value = escape(raw)
-        if value.utf8.contains(0x60) { // `
+        var value = hasHTMLSpecial ? escape(raw) : raw
+        if hasBacktick { // `
             value = replacing(codeSpanRegex, in: value) { match in
                 codeTokens.append("<code>\(match[1])</code>")
                 return "@@NPPCODE\(codeTokens.count - 1)@@"
             }
         }
-        if value.utf8.contains(0x21) && value.utf8.contains(0x5B) { // ! and [
+        if hasBang && hasBracket { // ! and [
             value = replacing(imageRegex, in: value) {
                 "<img src=\"\($0[2])\" alt=\"\($0[1])\">"
             }
         }
-        if value.utf8.contains(0x5B) { // [
+        if hasBracket { // [
             value = replacing(linkRegex, in: value) {
                 "<a href=\"\($0[2])\">\($0[1])</a>"
             }
         }
-        if value.utf8.contains(0x2A) || value.utf8.contains(0x5F) { // * or _
+        if hasStarOrUnderscore { // * or _
             value = replacing(boldRegex, in: value) { "<strong>\($0[1].isEmpty ? $0[2] : $0[1])</strong>" }
         }
-        if value.utf8.contains(0x7E) { // ~
+        if hasTilde { // ~
             value = replacing(strikeRegex, in: value) { "<del>\($0[1])</del>" }
         }
-        if value.utf8.contains(0x2A) || value.utf8.contains(0x5F) { // * or _
+        if hasStarOrUnderscore { // * or _
             value = replacing(italicRegex, in: value) { "<em>\($0[1].isEmpty ? $0[2] : $0[1])</em>" }
         }
         for (index, token) in codeTokens.enumerated() {
@@ -515,11 +551,19 @@ enum MarkdownHTMLRenderer {
             }
         }
         guard needsEscape else { return value }
-        return value.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: "&#39;")
+        var out = String()
+        out.reserveCapacity(value.count + 16)
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "&": out.append("&amp;")
+            case "<": out.append("&lt;")
+            case ">": out.append("&gt;")
+            case "\"": out.append("&quot;")
+            case "'": out.append("&#39;")
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
     }
 }
 
@@ -529,47 +573,62 @@ enum MarkdownPreviewBridge {
     static let script = #"""
     (() => {
       let applying = false, scheduled = false, generation = 0;
-      let cachedBlocks = null;
-      const blocks = () => {
-        if (!cachedBlocks) cachedBlocks = [...document.querySelectorAll('[data-source-line]')];
-        return cachedBlocks;
+      let cachedMetrics = null;
+      const invalidateMetrics = () => { cachedMetrics = null; };
+      const metrics = () => {
+        if (!cachedMetrics) {
+          const scrollY = window.scrollY;
+          const nodes = document.querySelectorAll('[data-source-line]');
+          const list = new Array(nodes.length);
+          for (let i = 0; i < nodes.length; i++) {
+            const el = nodes[i];
+            const rect = el.getBoundingClientRect();
+            list[i] = {
+              top: rect.top + scrollY,
+              height: Math.max(1, rect.height),
+              start: Number(el.dataset.sourceLine),
+              end: Number(el.dataset.sourceEnd)
+            };
+          }
+          cachedMetrics = list;
+        }
+        return cachedMetrics;
       };
-      const top = element => element.getBoundingClientRect().top + window.scrollY;
       const extent = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
       function position() {
-        const y = window.scrollY, nodes = blocks();
-        if (!nodes.length) return {line: 1, progress: 0};
-        let lo = 0, hi = nodes.length - 1, idx = 0;
+        const y = window.scrollY, list = metrics();
+        if (!list.length) return {line: 1, progress: 0};
+        let lo = 0, hi = list.length - 1, idx = 0;
         while (lo <= hi) {
           const mid = (lo + hi) >> 1;
-          if (top(nodes[mid]) <= y + 1) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+          if (list[mid].top <= y + 1) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
         }
-        const node = nodes[idx];
-        const start = Number(node.dataset.sourceLine), end = Number(node.dataset.sourceEnd);
-        const fraction = Math.max(0, Math.min(1, (y - top(node)) / Math.max(1, node.getBoundingClientRect().height)));
-        return {line: start + fraction * (end - start + 1), progress: extent() ? y / extent() : 0};
+        const m = list[idx];
+        const fraction = Math.max(0, Math.min(1, (y - m.top) / m.height));
+        const ext = extent();
+        return {line: m.start + fraction * (m.end - m.start + 1), progress: ext ? y / ext : 0};
       }
       function scrollToPosition(line, progress) {
-        const nodes = blocks();
-        let node = null;
-        if (nodes.length) {
-          let lo = 0, hi = nodes.length - 1, idx = 0;
+        const list = metrics();
+        let m = null;
+        if (list.length) {
+          let lo = 0, hi = list.length - 1, idx = 0;
           while (lo <= hi) {
             const mid = (lo + hi) >> 1;
-            if (Number(nodes[mid].dataset.sourceLine) <= line) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+            if (list[mid].start <= line) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
           }
-          node = nodes[idx];
+          m = list[idx];
         }
+        const ext = extent();
         let y = 0;
-        if (node) {
-          const start = Number(node.dataset.sourceLine), end = Number(node.dataset.sourceEnd);
-          y = top(node) + Math.max(0, Math.min(1, (line - start) / (end - start + 1))) * node.getBoundingClientRect().height;
-        } else if (extent() > 0 && Number.isFinite(progress)) {
-          y = Math.max(0, Math.min(1, progress)) * extent();
+        if (m) {
+          y = m.top + Math.max(0, Math.min(1, (line - m.start) / (m.end - m.start + 1))) * m.height;
+        } else if (ext > 0 && Number.isFinite(progress)) {
+          y = Math.max(0, Math.min(1, progress)) * ext;
         }
         applying = true;
         const token = ++generation;
-        window.scrollTo(0, Math.max(0, Math.min(extent(), y)));
+        window.scrollTo(0, Math.max(0, Math.min(ext, y)));
         clearTimeout(window.__notepadMarkdownRelease);
         window.__notepadMarkdownRelease = setTimeout(() => {
           if (token === generation) applying = false;
@@ -578,14 +637,23 @@ enum MarkdownPreviewBridge {
       window.notepadMarkdown = {
         position, scrollToPosition,
         copyText: () => window.getSelection().toString() || document.querySelector('main').innerText,
+        updateBody: (bodyHTML, className, line, progress) => {
+          if (className && document.documentElement.className !== className) {
+            document.documentElement.className = className;
+          }
+          document.querySelector('main').innerHTML = bodyHTML;
+          invalidateMetrics();
+          scrollToPosition(line, progress);
+        },
         update: (html, line, progress) => {
           const parsed = new DOMParser().parseFromString(html, 'text/html');
           document.documentElement.className = parsed.documentElement.className;
           document.querySelector('main').innerHTML = parsed.querySelector('main').innerHTML;
-          cachedBlocks = null;
+          invalidateMetrics();
           scrollToPosition(line, progress);
         }
       };
+      window.addEventListener('resize', invalidateMetrics, {passive: true});
       window.addEventListener('scroll', () => {
         if (applying || scheduled) return;
         scheduled = true;
@@ -595,7 +663,10 @@ enum MarkdownPreviewBridge {
         });
       }, {passive: true});
       document.addEventListener('load', event => {
-        if (event.target.tagName === 'IMG') window.webkit.messageHandlers.markdownViewport.postMessage(position());
+        if (event.target.tagName === 'IMG') {
+          invalidateMetrics();
+          window.webkit.messageHandlers.markdownViewport.postMessage(position());
+        }
       }, true);
     })();
     """#

@@ -5,7 +5,9 @@ final class EditorCoreTests: XCTestCase {
     func testLanguageDetection() {
         XCTAssertEqual(SyntaxLanguage.detect(filename: "ContentView.swift"), .swift)
         XCTAssertEqual(SyntaxLanguage.detect(filename: "package.json"), .json)
-        XCTAssertEqual(SyntaxLanguage.detect(filename: "settings.jsonc"), .jsonc)
+        XCTAssertEqual(SyntaxLanguage.detect(filename: "settings.jsonc"), .json)
+        XCTAssertEqual(SyntaxLanguage.fromPersistedRawValue("jsonc"), .json)
+        XCTAssertEqual(SyntaxLanguage.allCases.filter { $0.displayName.uppercased().contains("JSON") }.count, 1)
         XCTAssertEqual(SyntaxLanguage.detect(filename: "config.toml"), .toml)
         XCTAssertEqual(SyntaxLanguage.detect(filename: "README.md"), .markdown)
         XCTAssertEqual(SyntaxLanguage.detect(filename: "unknown"), .plainText)
@@ -636,7 +638,10 @@ final class EditorCoreTests: XCTestCase {
         XCTAssertTrue(LargeFilePolicy.disablesWordWrap(.huge))
         XCTAssertTrue(LargeFilePolicy.disablesSyntaxHighlight(.large, language: .swift))
         XCTAssertFalse(LargeFilePolicy.disablesSyntaxHighlight(.large, language: .json))
-        XCTAssertTrue(LargeFilePolicy.disablesBracketMatch(.large))
+        XCTAssertFalse(LargeFilePolicy.disablesSyntaxHighlight(.large, language: .markdown))
+        XCTAssertFalse(LargeFilePolicy.disablesSyntaxHighlight(.large, language: .sql))
+        XCTAssertFalse(LargeFilePolicy.disablesBracketMatch(.large))
+        XCTAssertTrue(LargeFilePolicy.disablesBracketMatch(.huge))
         XCTAssertTrue(LargeFilePolicy.disablesJSONFolding(.huge))
     }
 

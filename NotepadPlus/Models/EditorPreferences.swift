@@ -370,13 +370,8 @@ enum EditorToolbarItem: String, CaseIterable, Codable, Identifiable {
     case markdownPreview
     case commandPalette
     case functionList
-    case fileSearch
-    case snippets
-    case clipboardHistory
     case font
     case fontSize
-    case lineSpacing
-    case alignment
     case wordWrap
     case lineNumbers
     case whitespace
@@ -394,13 +389,8 @@ enum EditorToolbarItem: String, CaseIterable, Codable, Identifiable {
         case .markdownPreview: "Markdown 预览"
         case .commandPalette: "命令面板"
         case .functionList: "函数列表"
-        case .fileSearch: "搜索文件"
-        case .snippets: "代码片段"
-        case .clipboardHistory: "剪贴板历史"
         case .font: "字体"
         case .fontSize: "字体大小"
-        case .lineSpacing: "行间距"
-        case .alignment: "对齐"
         case .wordWrap: "自动换行"
         case .lineNumbers: "显示行号"
         case .whitespace: "显示空白字符"
@@ -418,13 +408,8 @@ enum EditorToolbarItem: String, CaseIterable, Codable, Identifiable {
         case .markdownPreview: "text.document"
         case .commandPalette: "command.square"
         case .functionList: "list.bullet.rectangle"
-        case .fileSearch: "doc.text.magnifyingglass"
-        case .snippets: "text.badge.plus"
-        case .clipboardHistory: "clipboard"
         case .font: "textformat"
         case .fontSize: "textformat.size"
-        case .lineSpacing: "line.3.horizontal"
-        case .alignment: "text.alignleft"
         case .wordWrap: "text.word.spacing"
         case .lineNumbers: "list.number"
         case .whitespace: "rectangle.dashed"
@@ -563,8 +548,8 @@ final class EditorPreferences: ObservableObject {
     @AppStorage("editor.autoSave") var autoSave = true { willSet { objectWillChange.send() } }
     /// Read directly by `UpdateChecker` under the same key.
     @AppStorage(UpdateChecker.automaticChecksKey) var autoCheckUpdates = true { willSet { objectWillChange.send() } }
-    /// ⌥⌘S from any app; needs Accessibility, so it is off until the user opts in.
-    @AppStorage("app.globalSnippetHotKey") var globalSnippetHotKeyEnabled = false { willSet { objectWillChange.send() } }
+    /// Highlight other visible occurrences of the selected word/token.
+    @AppStorage("editor.smartHighlight") var smartHighlightEnabled = true { willSet { objectWillChange.send() } }
     @AppStorage("app.language") private var languageRaw = AppLanguage.chinese.rawValue {
         willSet { objectWillChange.send() }
     }
@@ -595,13 +580,12 @@ final class EditorPreferences: ObservableObject {
     }
 
     static let defaultToolbarItems: [EditorToolbarItem] = [
-        // Keep the editor's typography controls at the leading edge of the
-        // right-hand command bar.  These are the controls users reach for
-        // most often while reading and editing, so they should be visible
-        // before navigation and preview actions in the default layout.
-        .font, .fontSize, .lineSpacing, .alignment,
+        // Keep the editor's core typography controls at the leading edge of the
+        // right-hand command bar, followed by high-frequency editing and
+        // navigation actions.
+        .font, .fontSize,
         .columnMode, .find, .splitEditor, .markdownPreview, .commandPalette,
-        .functionList, .fileSearch, .snippets, .clipboardHistory
+        .functionList
     ]
     @AppStorage("personalization.signatureStyle") private var signatureStyleRaw = SignatureDisplayStyle.typewriter.rawValue {
         willSet { objectWillChange.send() }
@@ -692,21 +676,14 @@ final class EditorPreferences: ObservableObject {
     var toolbarItems: [EditorToolbarItem] {
         get {
             guard let data = toolbarItemsJSON.data(using: .utf8),
-                  let values = try? JSONDecoder().decode([EditorToolbarItem].self, from: data),
-                  !values.isEmpty else { return Self.defaultToolbarItems }
-            // Older builds persisted a five-item toolbar before typography
-            // controls were introduced.  Add the new controls at the front
-            // when loading that preference so an existing installation gets
-            // the same useful default layout without resetting the user's
-            // remaining toolbar choices.
-            let leadingControls: [EditorToolbarItem] = [.font, .fontSize, .lineSpacing, .alignment]
-            let helperControls: [EditorToolbarItem] = [.functionList, .fileSearch, .snippets, .clipboardHistory]
-            // Move typography to the front; append helper tools if an older
-            // preference JSON never saved them.
-            let leading = leadingControls
+                  let rawValues = try? JSONDecoder().decode([String].self, from: data) else {
+                return Self.defaultToolbarItems
+            }
+            let values = rawValues.compactMap(EditorToolbarItem.init(rawValue:))
+            guard !values.isEmpty else { return Self.defaultToolbarItems }
+            let leadingControls: [EditorToolbarItem] = [.font, .fontSize]
             let remainder = values.filter { !leadingControls.contains($0) }
-            let missingHelpers = helperControls.filter { !remainder.contains($0) && !leading.contains($0) }
-            return leading + remainder + missingHelpers
+            return leadingControls + remainder
         }
         set {
             guard let data = try? JSONEncoder().encode(newValue),
@@ -855,8 +832,27 @@ final class EditorPreferences: ObservableObject {
         }
     }
 
-    var themeBackgroundColor: Color { Color(hex: customBackgroundHexForAppearance) }
-    var themeForegroundColor: Color { Color(hex: customForegroundHexForAppearance) }
+    var themeBackgroundColor: Color {
+        if appearance == .system {
+            #if canImport(UIKit)
+            return Color(uiColor: .systemBackground)
+            #else
+            return Color(hex: "#FFFFFF")
+            #endif
+        }
+        return Color(hex: customBackgroundHexForAppearance)
+    }
+
+    var themeForegroundColor: Color {
+        if appearance == .system {
+            #if canImport(UIKit)
+            return Color(uiColor: .label)
+            #else
+            return Color(hex: "#202124")
+            #endif
+        }
+        return Color(hex: customForegroundHexForAppearance)
+    }
 
     private var customBackgroundHexForAppearance: String {
         switch appearance {
@@ -921,6 +917,10 @@ final class EditorPreferences: ObservableObject {
         case .sortLinesAscending: tr("行升序排列 A → Z", "Sort Lines A → Z")
         case .sortLinesDescending: tr("行降序排列 Z → A", "Sort Lines Z → A")
         case .removeDuplicateLines: tr("删除重复行", "Remove Duplicate Lines")
+        case .base64Encode: tr("Base64 编码", "Base64 Encode")
+        case .base64Decode: tr("Base64 解码", "Base64 Decode")
+        case .urlEncode: tr("URL 编码", "URL Encode")
+        case .urlDecode: tr("URL 解码", "URL Decode")
         }
     }
 

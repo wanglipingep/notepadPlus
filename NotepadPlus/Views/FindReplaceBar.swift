@@ -16,6 +16,7 @@ struct FindReplaceBar: View {
     @ObservedObject var state: FindReplaceState
     @Binding var isPresented: Bool
     let onDocumentChange: () -> Void
+    var onExtractLines: ((String, Int) -> Void)? = nil
 
     @State private var matches: [NSRange] = []
     @State private var currentMatch: NSRange?
@@ -52,7 +53,9 @@ struct FindReplaceBar: View {
                     .textSelection(.enabled)
             }
         }
-        .padding(10).background(.bar)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .secondarySystemBackground))
         .overlay(alignment: .bottom) { Divider() }
         .onAppear { prepareSearch() }
         .onChange(of: state.focusRequest) { _, _ in prepareSearch() }
@@ -98,32 +101,58 @@ struct FindReplaceBar: View {
 
     private var searchRow: some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField(preferences.tr("查找", "Find"), text: $state.query)
-                .textFieldStyle(.roundedBorder)
-                .focused($focusedField, equals: .query)
-                .onSubmit(findNext)
-                .onKeyPress(KeyEquivalent.return, phases: .down) { press in
-                    guard press.modifiers.contains(.shift) else { return .ignored }
-                    findPrevious()
-                    return .handled
-                }
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            TextField(
+                "",
+                text: $state.query,
+                prompt: Text(preferences.tr("查找内容…", "Find…")).foregroundStyle(Color.primary.opacity(0.45))
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(uiColor: .tertiarySystemBackground))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(
+                        focusedField == .query ? Color.green.opacity(0.85) : Color.primary.opacity(0.18),
+                        lineWidth: focusedField == .query ? 1.5 : 1
+                    )
+            )
+            .focused($focusedField, equals: .query)
+            .onSubmit(findNext)
+            .onKeyPress(KeyEquivalent.return, phases: .down) { press in
+                guard press.modifiers.contains(.shift) else { return .ignored }
+                findPrevious()
+                return .handled
+            }
             Button {
                 fillQueryFromSelection()
                 scheduleCountUpdate(debounceMs: 0)
                 focusedField = .query
             } label: { Image(systemName: "text.cursor") }
+            .buttonStyle(EditorActionButtonStyle(compact: true))
             .disabled(!hasSelection)
             .accessibilityLabel("选中文本用于查找")
             .help("选中文本用于查找")
             Text(matchStatus)
-                .font(.caption.monospacedDigit()).frame(minWidth: 58)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(matches.isEmpty ? Color.secondary : Color.primary)
+                .frame(minWidth: 52)
                 .help("当前匹配 / 匹配总数")
             Button(action: findPrevious) { Image(systemName: "chevron.up") }
+                .buttonStyle(EditorActionButtonStyle(compact: true))
                 .disabled(matches.isEmpty)
                 .help("上一个匹配项（Shift+Enter）")
                 .accessibilityLabel("上一个匹配项")
             Button(action: findNext) { Image(systemName: "chevron.down") }
+                .buttonStyle(EditorActionButtonStyle(compact: true))
                 .disabled(matches.isEmpty)
                 .help("下一个匹配项（Enter）")
                 .accessibilityLabel("下一个匹配项")
@@ -135,21 +164,56 @@ struct FindReplaceBar: View {
                 }
             } label: {
                 Label("查找全部", systemImage: "list.bullet.rectangle")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(state.query.isEmpty || hasError ? Color.primary.opacity(0.42) : .primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(state.query.isEmpty || hasError ? 0.05 : 0.11))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(Color.primary.opacity(state.query.isEmpty || hasError ? 0.10 : 0.18), lineWidth: 1)
+                    )
             }
+            .menuStyle(.borderlessButton)
             .disabled(state.query.isEmpty || hasError)
             .help("按当前选区、文档或文件夹范围列出全部匹配项")
             Button { isPresented = false } label: { Image(systemName: "xmark") }
+                .buttonStyle(EditorActionButtonStyle(compact: true))
                 .accessibilityLabel("关闭查找").help("关闭查找栏（Esc）")
         }
     }
 
     private var replacementRow: some View {
         HStack(spacing: 8) {
-            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary)
-            TextField("替换为（留空可删除匹配内容）", text: $state.replacement)
-                .textFieldStyle(.roundedBorder)
-                .focused($focusedField, equals: .replacement)
-                .onSubmit(replaceCurrent)
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            TextField(
+                "",
+                text: $state.replacement,
+                prompt: Text("替换为（留空可删除匹配内容）").foregroundStyle(Color.primary.opacity(0.45))
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(uiColor: .tertiarySystemBackground))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(
+                        focusedField == .replacement ? Color.green.opacity(0.85) : Color.primary.opacity(0.18),
+                        lineWidth: focusedField == .replacement ? 1.5 : 1
+                    )
+            )
+            .focused($focusedField, equals: .replacement)
+            .onSubmit(replaceCurrent)
             Button {
                 guard let text = selectedText else { return }
                 state.replacement = SearchEngine.literalReplacement(text, options: state.options)
@@ -158,29 +222,44 @@ struct FindReplaceBar: View {
             } label: {
                 Label("选中文本作为替换", systemImage: "text.badge.plus")
             }
-            .buttonStyle(.bordered).disabled(!hasSelection)
+            .buttonStyle(EditorActionButtonStyle())
+            .disabled(!hasSelection)
             .help("先在编辑器中选中文字，再点击此按钮；特殊字符会按原文替换")
             Button("替换", action: replaceCurrent)
-                .buttonStyle(.bordered).disabled(state.query.isEmpty || hasError)
+                .buttonStyle(EditorActionButtonStyle())
+                .disabled(state.query.isEmpty || hasError)
             Button("全部替换", action: replaceAll)
-                .buttonStyle(.borderedProminent).tint(.green)
+                .buttonStyle(EditorActionButtonStyle(prominent: true))
                 .disabled(state.query.isEmpty || hasError)
         }
     }
 
     private var marksRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 NotificationCenter.default.post(
                     name: .markAllSearchRequested,
                     object: MarkAllRequest(query: state.query, options: state.options, range: selectionScope)
                 )
-            } label: { Label("标记全部", systemImage: "bookmark") }
-            .buttonStyle(.bordered).disabled(matches.isEmpty)
+            } label: { Label("高亮全部", systemImage: "highlighter") }
+            .buttonStyle(EditorActionButtonStyle())
+            .disabled(matches.isEmpty)
             Button {
                 NotificationCenter.default.post(name: .clearSearchMarksRequested, object: nil)
-            } label: { Label("清除标记", systemImage: "bookmark.slash") }
-            .buttonStyle(.bordered)
+            } label: { Label("清除高亮", systemImage: "xmark.circle") }
+            .buttonStyle(EditorActionButtonStyle())
+            Button {
+                markMatchingLinesAsBookmarks()
+            } label: { Label("标为书签", systemImage: "bookmark.fill") }
+            .buttonStyle(EditorActionButtonStyle())
+            .disabled(matches.isEmpty)
+            .help("将所有包含匹配项的行加入书签，便于批量复制或删除")
+            Button {
+                extractMatchingLines()
+            } label: { Label("提取匹配行", systemImage: "doc.badge.plus") }
+            .buttonStyle(EditorActionButtonStyle())
+            .disabled(matches.isEmpty || onExtractLines == nil)
+            .help("将所有匹配行提取到一个新标签页中")
             if let selectionScope {
                 Text("限定选区：\(selectionScope.length) 字符").font(.caption).foregroundStyle(.secondary)
             }
@@ -206,7 +285,7 @@ struct FindReplaceBar: View {
     }
 
     private var searchOptions: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Toggle("区分大小写", isOn: $state.options.caseSensitive)
             Toggle("全词匹配", isOn: $state.options.wholeWord)
                 .disabled(state.options.regularExpression)
@@ -221,7 +300,7 @@ struct FindReplaceBar: View {
                 Toggle("点号匹配换行", isOn: $state.options.dotMatchesNewline)
             }
         }
-        .toggleStyle(.button).font(.callout)
+        .toggleStyle(EditorOptionToggleStyle())
     }
 
     private var validSelection: NSRange? {
@@ -458,7 +537,29 @@ struct FindReplaceBar: View {
         }
     }
 
+    private func markMatchingLinesAsBookmarks() {
+        ensureMatchesUpToDateSync()
+        guard !matches.isEmpty else { return }
+        let lines = BookmarkLineOperations.lineNumbers(for: matches, in: document.content)
+        document.bookmarks.formUnion(lines)
+        message = "已将 \(lines.count) 个匹配行加入书签"
+    }
+
+    private func extractMatchingLines() {
+        ensureMatchesUpToDateSync()
+        guard !matches.isEmpty else { return }
+        let extracted = BookmarkLineOperations.extractMatchingLines(from: document.content, matchRanges: matches)
+        guard extracted.lineCount > 0 else { return }
+        onExtractLines?(extracted.text, extracted.lineCount)
+        message = "已提取 \(extracted.lineCount) 行到新标签页"
+    }
+
     private func replaceCurrent() {
+        guard !document.isReadOnly else {
+            hasError = true
+            message = "当前文档为只读状态，请先解锁后再替换"
+            return
+        }
         ensureMatchesUpToDateSync()
         guard !hasError else { return }
         guard let idx = indexOfMatch(equalTo: document.selection) else { findNext(); return }
@@ -491,6 +592,11 @@ struct FindReplaceBar: View {
     }
 
     private func replaceAll() {
+        guard !document.isReadOnly else {
+            hasError = true
+            message = "当前文档为只读状态，请先解锁后再替换"
+            return
+        }
         ensureMatchesUpToDateSync()
         guard !hasError else { return }
         do {
@@ -548,5 +654,92 @@ struct FindReplaceBar: View {
         let start = range.location <= prefix ? range.location : (range.location >= removedEnd ? range.location + delta : prefix)
         let end = NSMaxRange(range) < prefix ? NSMaxRange(range) : (NSMaxRange(range) >= removedEnd ? NSMaxRange(range) + delta : insertedEnd)
         selectionScope = NSRange(location: max(0, start), length: max(0, end - start))
+    }
+}
+
+/// High-contrast adaptive button style for toolbars/bars on Mac Catalyst so
+/// enabled and disabled buttons stay clearly legible in both Dark & Light modes
+/// (avoids Catalyst's dark-on-black disabled `.bordered` capsules).
+struct EditorActionButtonStyle: ButtonStyle {
+    var prominent: Bool = false
+    var compact: Bool = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let horizontalPadding: CGFloat = compact ? 7 : 10
+        let verticalPadding: CGFloat = compact ? 5 : 5
+        let fill: Color = {
+            if prominent {
+                if !isEnabled { return Color(red: 0.20, green: 0.66, blue: 0.34).opacity(0.28) }
+                return configuration.isPressed
+                    ? Color(red: 0.16, green: 0.56, blue: 0.27)
+                    : Color(red: 0.20, green: 0.66, blue: 0.34)
+            } else {
+                if !isEnabled { return Color.primary.opacity(0.055) }
+                return configuration.isPressed
+                    ? Color.primary.opacity(0.18)
+                    : Color.primary.opacity(0.11)
+            }
+        }()
+        let border: Color = {
+            if prominent {
+                return isEnabled
+                    ? Color.green.opacity(0.45)
+                    : Color.green.opacity(0.22)
+            }
+            return Color.primary.opacity(isEnabled ? 0.18 : 0.11)
+        }()
+        let foreground: Color = {
+            if prominent {
+                return isEnabled ? .white : Color.primary.opacity(0.55)
+            }
+            return isEnabled ? .primary : Color.primary.opacity(0.46)
+        }()
+
+        configuration.label
+            .font(.caption.weight(.medium))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(border, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+}
+
+struct EditorOptionToggleStyle: ToggleStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isOn = configuration.isOn
+        let fill: Color = {
+            if !isEnabled { return Color.primary.opacity(0.04) }
+            if isOn { return Color.green.opacity(0.24) }
+            return Color.primary.opacity(0.08)
+        }()
+        let border: Color = {
+            if !isEnabled { return Color.primary.opacity(0.09) }
+            if isOn { return Color.green.opacity(0.65) }
+            return Color.primary.opacity(0.15)
+        }()
+        let foreground: Color = {
+            if !isEnabled { return Color.primary.opacity(0.42) }
+            if isOn { return .primary }
+            return Color.primary.opacity(0.84)
+        }()
+
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            configuration.label
+                .font(.caption.weight(isOn ? .semibold : .regular))
+                .foregroundStyle(foreground)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(fill))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(border, lineWidth: 1))
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }

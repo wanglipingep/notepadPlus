@@ -118,12 +118,9 @@ struct RootView: View {
     @State private var isInstallReminderPresented = false
     @State private var isCommandPalettePresented = false
     @State private var isQuickOpenPresented = false
-    @State private var isFileSearchPresented = false
     @State private var isFileComparePresented = false
-    @State private var isSnippetsPresented = false
-    @State private var snippetsEntryMode: SnippetsEntryMode = .search
-    @State private var isClipboardHistoryPresented = false
     @State private var isToolbarCustomizationPresented = false
+    @State private var isLineAffixPresented = false
     @State private var exportPayload: ExportTextDocument?
     @State private var exportingDocumentID: UUID?
     @State private var closeAfterExport = false
@@ -162,10 +159,7 @@ struct RootView: View {
                         }
                     }
                 }
-                fileSearchFloatingOverlay
                 fileCompareFloatingOverlay
-                snippetsFloatingOverlay
-                clipboardFloatingOverlay
                 settingsFloatingOverlay
                 releaseNotesFloatingOverlay
             }
@@ -257,6 +251,11 @@ struct RootView: View {
             .sheet(isPresented: $isGoToLinePresented) {
                 if let document = workspace.activeDocument {
                     GoToLineSheet(document: document, preferences: preferences, isPresented: $isGoToLinePresented)
+                }
+            }
+            .sheet(isPresented: $isLineAffixPresented) {
+                if let document = workspace.activeDocument {
+                    LineAffixSheet(document: document, workspace: workspace, isPresented: $isLineAffixPresented)
                 }
             }
             .sheet(isPresented: $isCommandPalettePresented) {
@@ -396,15 +395,6 @@ struct RootView: View {
                 guard let document = notification.object as? EditorDocument else { return }
                 requestExit(document)
             }
-            .onReceive(NotificationCenter.default.publisher(for: .openSnippetsGlobalHotKey)) { _ in
-                openSnippetsFromGlobalHotKey()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .openAccessibilitySettings)) { _ in
-                openAccessibilitySettings()
-            }
-            .onChange(of: preferences.globalSnippetHotKeyEnabled) { _, _ in
-                updateSnippetGlobalHotKey(requestPermission: true)
-            }
             .onReceive(NotificationCenter.default.publisher(for: .desktopCommand)) { notification in
                 guard let command = notification.object as? DesktopCommand else { return }
                 handle(command)
@@ -448,10 +438,7 @@ struct RootView: View {
         KeyboardShortcutMonitor.shared.configure(preferences: preferences) { action in
             performShortcutAction(action)
         }
-        ClipboardHistoryStore.shared.startMonitoring()
-        SystemSnippetBridge.startFrontmostTracking()
         presentInstallReminderIfNeeded()
-        installSnippetGlobalHotKey()
         UpdateChecker.shared.startAutomaticChecks()
     }
 
@@ -731,26 +718,22 @@ struct RootView: View {
                 Button(preferences.tr("删除当前 JSON 值", "Delete JSON Value")) {
                     handle(.native(.deleteJSONValue))
                 }
-                .disabled(workspace.activeDocument?.language != .json
-                    && workspace.activeDocument?.language != .jsonc)
+                .disabled(workspace.activeDocument?.language != .json)
 
                 Button(preferences.tr("折叠当前括号", "Fold Current Bracket")) {
                     handle(.native(.foldCurrentJSON))
                 }
-                .disabled(workspace.activeDocument?.language != .json
-                    && workspace.activeDocument?.language != .jsonc)
+                .disabled(workspace.activeDocument?.language != .json)
 
                 Button(preferences.tr("折叠全部 JSON", "Fold All JSON")) {
                     handle(.native(.foldAllJSON))
                 }
-                .disabled(workspace.activeDocument?.language != .json
-                    && workspace.activeDocument?.language != .jsonc)
+                .disabled(workspace.activeDocument?.language != .json)
 
                 Button(preferences.tr("展开全部 JSON", "Unfold All JSON")) {
                     handle(.native(.unfoldAllJSON))
                 }
-                .disabled(workspace.activeDocument?.language != .json
-                    && workspace.activeDocument?.language != .jsonc)
+                .disabled(workspace.activeDocument?.language != .json)
 
                 Menu(preferences.tr("行操作", "Line Operations")) {
                     ForEach(LineEditingAction.allCases) { action in
@@ -827,17 +810,14 @@ struct RootView: View {
                 Button("书签面板") { handle(.showBookmarksPanel) }
                 Button("文档信息") { handle(.showDocumentInfo) }
                 Button("在文件中查找…") { handle(.findInFiles) }
+                Button("JSON 工具") { handle(.showJSONTools) }
             }
             Section("辅助工具") {
-                Button("搜索文件…") { openFileSearchFromMenu() }
                 Button("文件比对…") { isFileComparePresented = true }
-                Button("搜索代码片段…") { openSnippetsPalette(mode: .search) }
-                Button("新建代码片段…") { openSnippetsPalette(mode: .create) }
-                Button("剪贴板历史…") { openClipboardHistory() }
+                Button("行首/行尾批量添加…") { handle(.showLineAffixSheet) }
                 Button("命令面板…") { isCommandPalettePresented = true }
             }
             Divider()
-            Button("打开辅助功能设置…") { openAccessibilitySettings() }
             Button("配置工具栏…") { isToolbarCustomizationPresented = true }
             Button("恢复默认工具栏") { preferences.resetToolbarItems() }
         } label: {
@@ -846,7 +826,7 @@ struct RootView: View {
         }
         .menuStyle(.borderlessButton)
         .accessibilityLabel("辅助工具与更多")
-        .toolbarTip("函数列表、搜索文件、代码片段、剪贴板等")
+        .toolbarTip("面板、文件比对、批量行处理与工具栏配置")
     }
 
     private var commandBarDivider: some View {
@@ -892,26 +872,10 @@ struct RootView: View {
             Button { handle(.showFunctionList) } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }
                 .buttonStyle(.plain)
                 .toolbarTip("函数列表（视图菜单 / 底部面板）")
-        case .fileSearch:
-            Button { openFileSearchFromMenu() } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }
-                .buttonStyle(.plain)
-                .toolbarTip("搜索文件（⇧⌘O）")
-        case .snippets:
-            Button { openSnippetsPalette(mode: .search) } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }
-                .buttonStyle(.plain)
-                .toolbarTip("代码片段（⌥⌘S，可粘贴到任意应用光标处）")
-        case .clipboardHistory:
-            Button { openClipboardHistory() } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }
-                .buttonStyle(.plain)
-                .toolbarTip("剪贴板历史（⇧⌘V，粘贴到原光标处）")
         case .font:
             Menu { ForEach(EditorPreferences.editorFonts, id: \.self) { name in Button(fontDisplayName(name)) { preferences.fontName = name } } } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }.menuStyle(.borderlessButton).toolbarTip("字体")
         case .fontSize:
             Menu { ForEach([10,12,14,15,16,18,20,24,28,32,36,40], id: \.self) { size in Button("\(size) 磅") { preferences.fontSize = Double(size) } } } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }.menuStyle(.borderlessButton).toolbarTip("字体大小")
-        case .lineSpacing:
-            Menu { ForEach([0.0, 2.0, 4.0, 6.0, 8.0], id: \.self) { value in Button("\(Int(value)) 磅") { preferences.lineSpacing = value } } } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }.menuStyle(.borderlessButton).toolbarTip("行间距")
-        case .alignment:
-            Menu { ForEach(EditorTextAlignment.allCases) { value in Button { preferences.textAlignment = value } label: { Label(value.title, systemImage: value.icon) } } } label: { Image(systemName: item.icon).frame(width: 28, height: 28) }.menuStyle(.borderlessButton).toolbarTip("文本对齐")
         case .wordWrap:
             Toggle(isOn: $preferences.wordWrap) { Image(systemName: item.icon).frame(width: 28, height: 28) }.toggleStyle(.button).toolbarTip("自动换行")
         case .lineNumbers:
@@ -942,24 +906,6 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private var fileSearchFloatingOverlay: some View {
-        if isFileSearchPresented {
-            FloatingPanelHost(
-                isPresented: $isFileSearchPresented,
-                title: preferences.tr("搜索文件", "Search Files")
-            ) {
-                FileSearchView(
-                    workspace: workspace,
-                    preferences: preferences,
-                    dismiss: { isFileSearchPresented = false },
-                    fillsAvailableSpace: true
-                )
-            }
-            .zIndex(40)
-        }
-    }
-
-    @ViewBuilder
     private var fileCompareFloatingOverlay: some View {
         if isFileComparePresented {
             FloatingPanelHost(
@@ -979,43 +925,6 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private var snippetsFloatingOverlay: some View {
-        if isSnippetsPresented {
-            FloatingPanelHost(
-                isPresented: $isSnippetsPresented,
-                title: preferences.tr("代码片段", "Snippets")
-            ) {
-                SnippetsView(
-                    workspace: workspace,
-                    preferences: preferences,
-                    initialMode: snippetsEntryMode,
-                    fillsAvailableSpace: true,
-                    dismiss: { isSnippetsPresented = false }
-                )
-            }
-            .zIndex(45)
-        }
-    }
-
-    @ViewBuilder
-    private var clipboardFloatingOverlay: some View {
-        if isClipboardHistoryPresented {
-            FloatingPanelHost(
-                isPresented: $isClipboardHistoryPresented,
-                title: preferences.tr("剪贴板历史", "Clipboard History")
-            ) {
-                ClipboardHistoryView(
-                    workspace: workspace,
-                    preferences: preferences,
-                    fillsAvailableSpace: true,
-                    dismiss: { isClipboardHistoryPresented = false }
-                )
-            }
-            .zIndex(46)
-        }
-    }
-
-    @ViewBuilder
     private var releaseNotesFloatingOverlay: some View {
         if isReleaseNotesPresented {
             FloatingPanelHost(
@@ -1029,51 +938,6 @@ struct RootView: View {
             }
             .zIndex(55)
         }
-    }
-
-    private func installSnippetGlobalHotKey() {
-        #if targetEnvironment(macCatalyst)
-        SnippetGlobalHotKey.shared.onPressed = {
-            NotificationCenter.default.post(name: .openSnippetsGlobalHotKey, object: nil)
-        }
-        // Launch never prompts; only turning the preference on does.
-        updateSnippetGlobalHotKey(requestPermission: false)
-        #endif
-    }
-
-    private func updateSnippetGlobalHotKey(requestPermission: Bool) {
-        #if targetEnvironment(macCatalyst)
-        if preferences.globalSnippetHotKeyEnabled {
-            SnippetGlobalHotKey.shared.start(requestPermission: requestPermission)
-        } else {
-            SnippetGlobalHotKey.shared.stop()
-        }
-        #endif
-    }
-
-    private func openSnippetsFromGlobalHotKey() {
-        // Capture the other app *before* we become frontmost (Raycast order).
-        SystemSnippetBridge.captureFrontmostApplication()
-        snippetsEntryMode = .search
-        isSnippetsPresented = true
-        #if targetEnvironment(macCatalyst)
-        activateSelfApplication()
-        #endif
-    }
-
-    private func openSnippetsPalette(mode: SnippetsEntryMode) {
-        SystemSnippetBridge.captureFrontmostApplication()
-        snippetsEntryMode = mode
-        isSnippetsPresented = true
-    }
-
-    private func openClipboardHistory() {
-        SystemSnippetBridge.captureFrontmostApplication()
-        isClipboardHistoryPresented = true
-    }
-
-    private func openFileSearchFromMenu() {
-        isFileSearchPresented = true
     }
 
     private var updateAlertTitle: String {
@@ -1134,41 +998,6 @@ struct RootView: View {
         )
     }
 
-    private func openAccessibilitySettings() {
-        SystemSnippetBridge.promptAccessibilityIfNeeded()
-        let urls = [
-            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
-            URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"),
-            URL(string: "x-apple.systempreferences:com.apple.preference.security")
-        ].compactMap { $0 }
-        for url in urls {
-            if UIApplication.shared.canOpenURL(url) {
-                UIApplication.shared.open(url)
-                return
-            }
-        }
-    }
-
-    #if targetEnvironment(macCatalyst)
-    private func activateSelfApplication() {
-        guard let bid = Bundle.main.bundleIdentifier,
-              let cls = NSClassFromString("NSRunningApplication") as? NSObject.Type,
-              let method = class_getClassMethod(cls, NSSelectorFromString("runningApplicationsWithBundleIdentifier:"))
-        else { return }
-        typealias Fn = @convention(c) (AnyClass, Selector, NSString) -> Unmanaged<NSArray>?
-        let fn = unsafeBitCast(method_getImplementation(method), to: Fn.self)
-        guard let apps = fn(cls, NSSelectorFromString("runningApplicationsWithBundleIdentifier:"), bid as NSString)?
-            .takeUnretainedValue(),
-              let app = apps.firstObject as? NSObject
-        else { return }
-        let sel = NSSelectorFromString("activateWithOptions:")
-        guard let activateMethod = class_getInstanceMethod(object_getClass(app), sel) else { return }
-        typealias ActivateFn = @convention(c) (AnyObject, Selector, UInt) -> Bool
-        let activate = unsafeBitCast(method_getImplementation(activateMethod), to: ActivateFn.self)
-        _ = activate(app, sel, 1 << 1)
-    }
-    #endif
-
     private var errorIsPresented: Binding<Bool> {
         Binding(
             get: { workspace.errorMessage != nil },
@@ -1206,6 +1035,32 @@ struct RootView: View {
         case .closeActiveDocument:
             // Menu / ⌘W matches the tab ×：hide from tabs, keep in 文档导航.
             if let document = workspace.activeDocument { workspace.hideFromTabs(document) }
+        case .reopenClosedTab:
+            workspace.reopenLastClosedTab()
+        case .toggleReadOnly:
+            if let document = workspace.activeDocument { workspace.toggleReadOnly(document) }
+        case .toggleTailMonitoring:
+            if let document = workspace.activeDocument { workspace.toggleTailMonitoring(document) }
+        case .showLineAffixSheet:
+            if workspace.activeDocument != nil { isLineAffixPresented = true }
+        case .copyBookmarkedLines:
+            if let document = workspace.activeDocument {
+                let result = workspace.bookmarkedLinesText(from: document)
+                if result.count > 0 {
+                    UIPasteboard.general.string = result.text
+                    workspace.showNotice("已复制 \(result.count) 行书签内容")
+                } else {
+                    workspace.showNotice("当前文档没有书签")
+                }
+            }
+        case .removeBookmarkedLines:
+            if let document = workspace.activeDocument { workspace.removeBookmarkedLines(in: document) }
+        case .removeUnbookmarkedLines:
+            if let document = workspace.activeDocument { workspace.removeUnbookmarkedLines(in: document) }
+        case .invertBookmarks:
+            if let document = workspace.activeDocument { workspace.invertBookmarks(in: document) }
+        case .clearBookmarks:
+            if let document = workspace.activeDocument { workspace.clearBookmarks(in: document) }
         case .find:
             workspace.presentFindBar()
         case .replace:
@@ -1239,12 +1094,10 @@ struct RootView: View {
         case .showBookmarksPanel:
             workspace.showBottomPanel(.bookmarks)
         case .showJSONPath:
-            workspace.showBottomPanel(.jsonPath)
+            workspace.showJSONPanel(.path)
         case .validateJSON:
-            // Open the toolbox and ask it to validate immediately so the
-            // command really performs "JSON 错误定位" instead of merely
-            // navigating to a panel where the user has to click again.
-            workspace.showBottomPanel(.jsonTools)
+            // Open the unified JSON panel on the tools tab and validate immediately.
+            workspace.showJSONPanel(.tools)
             if let document = workspace.activeDocument {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(
@@ -1254,9 +1107,9 @@ struct RootView: View {
                 }
             }
         case .showJSONTree:
-            workspace.showBottomPanel(.jsonTree)
+            workspace.showJSONPanel(.tree)
         case .showJSONTools:
-            workspace.showBottomPanel(.jsonTools)
+            workspace.showJSONPanel(.tools)
         case .transformText(let transformation):
             if let document = workspace.activeDocument { workspace.apply(transformation, to: document) }
         case .editLine(let action):
@@ -1279,16 +1132,8 @@ struct RootView: View {
             isCommandPalettePresented = true
         case .quickOpen:
             isQuickOpenPresented = true
-        case .showFileSearch:
-            isFileSearchPresented = true
         case .showFileCompare:
             isFileComparePresented = true
-        case .showSnippets:
-            openSnippetsPalette(mode: .search)
-        case .showCreateSnippet:
-            openSnippetsPalette(mode: .create)
-        case .showClipboardHistory:
-            openClipboardHistory()
         case .showAbout:
             isAboutPresented = true
         case .showReleaseNotes:
@@ -2381,8 +2226,6 @@ extension Notification.Name {
     static let desktopCommand = Notification.Name("NotepadPlus.desktopCommand")
     static let toolbarTipChanged = Notification.Name("NotepadPlus.toolbarTipChanged")
     static let jsonValidationRequested = Notification.Name("NotepadPlus.jsonValidationRequested")
-    static let openSnippetsGlobalHotKey = Notification.Name("NotepadPlus.openSnippetsGlobalHotKey")
-    static let openAccessibilitySettings = Notification.Name("NotepadPlus.openAccessibilitySettings")
 }
 
 enum DesktopCommand {
@@ -2429,11 +2272,16 @@ enum DesktopCommand {
     case zoom(Double)
     case showCommandPalette
     case quickOpen
-    case showFileSearch
     case showFileCompare
-    case showSnippets
-    case showCreateSnippet
-    case showClipboardHistory
+    case reopenClosedTab
+    case toggleReadOnly
+    case toggleTailMonitoring
+    case showLineAffixSheet
+    case copyBookmarkedLines
+    case removeBookmarkedLines
+    case removeUnbookmarkedLines
+    case invertBookmarks
+    case clearBookmarks
 }
 
 /// A searchable command launcher inspired by Notepad++'s command palette.
@@ -2462,17 +2310,26 @@ private struct CommandPaletteView: View {
             Item(id: "save", title: "保存", subtitle: "文件", icon: "square.and.arrow.down", command: .saveDocument),
             Item(id: "saveall", title: "全部保存", subtitle: "文件", icon: "square.and.arrow.down.on.square", command: .saveAll),
             Item(id: "close", title: "关闭当前文档", subtitle: "文件", icon: "xmark", command: .closeActiveDocument),
+            Item(id: "reopen-tab", title: "重新打开关闭的标签页", subtitle: "文件", icon: "arrow.uturn.backward.square", command: .reopenClosedTab),
+            Item(id: "readonly", title: "切换只读保护", subtitle: "文档", icon: "lock", command: .toggleReadOnly),
+            Item(id: "tail-mode", title: "监控日志末尾（Tail）", subtitle: "文档", icon: "dot.radiowaves.left.and.right", command: .toggleTailMonitoring),
             Item(id: "find", title: "查找与替换", subtitle: "搜索", icon: "magnifyingglass", command: .find),
             Item(id: "findfiles", title: "在文件中查找", subtitle: "搜索", icon: "doc.text.magnifyingglass", command: .findInFiles),
             Item(id: "functions", title: "函数列表", subtitle: "视图 · 底部面板", icon: "list.bullet.rectangle", command: .showFunctionList),
             Item(id: "bookmarks-panel", title: "书签面板", subtitle: "视图 · 底部面板", icon: "bookmark", command: .showBookmarksPanel),
+            Item(id: "bookmarks-copy", title: "复制所有书签行", subtitle: "书签", icon: "doc.on.doc", command: .copyBookmarkedLines),
+            Item(id: "bookmarks-remove", title: "删除所有书签行", subtitle: "书签", icon: "trash", command: .removeBookmarkedLines),
+            Item(id: "bookmarks-keep", title: "仅保留书签行（删除未标记行）", subtitle: "书签", icon: "line.3.horizontal.decrease.circle", command: .removeUnbookmarkedLines),
+            Item(id: "bookmarks-invert", title: "反转书签", subtitle: "书签", icon: "arrow.triangle.2.circlepath", command: .invertBookmarks),
+            Item(id: "bookmarks-clear", title: "清除全部书签", subtitle: "书签", icon: "bookmark.slash", command: .clearBookmarks),
             Item(id: "doc-info", title: "文档信息", subtitle: "视图 · 底部面板", icon: "info.circle", command: .showDocumentInfo),
             Item(id: "select-next", title: "选择下一个匹配项", subtitle: "编辑", icon: "plus.magnifyingglass", command: .native(.selectNextOccurrence)),
-            Item(id: "file-search", title: "搜索文件（全盘）…", subtitle: "搜索 / 辅助工具", icon: "doc.text.magnifyingglass", command: .showFileSearch),
-            Item(id: "compare", title: "文件比对…", subtitle: "搜索 / 辅助工具", icon: "rectangle.split.2x1", command: .showFileCompare),
-            Item(id: "snippets", title: "搜索代码片段…", subtitle: "辅助工具", icon: "text.badge.plus", command: .showSnippets),
-            Item(id: "snippets-create", title: "新建代码片段…", subtitle: "辅助工具", icon: "doc.badge.plus", command: .showCreateSnippet),
-            Item(id: "clipboard", title: "剪贴板历史…", subtitle: "辅助工具", icon: "clipboard", command: .showClipboardHistory),
+            Item(id: "compare", title: "文件比对…", subtitle: "辅助工具", icon: "rectangle.split.2x1", command: .showFileCompare),
+            Item(id: "line-affix", title: "行首/行尾批量添加…", subtitle: "编辑 · 行操作", icon: "text.insert", command: .showLineAffixSheet),
+            Item(id: "base64-encode", title: "Base64 编码", subtitle: "编码转换", icon: "lock.doc", command: .transformText(.base64Encode)),
+            Item(id: "base64-decode", title: "Base64 解码", subtitle: "编码转换", icon: "lock.open", command: .transformText(.base64Decode)),
+            Item(id: "url-encode", title: "URL 编码", subtitle: "编码转换", icon: "link", command: .transformText(.urlEncode)),
+            Item(id: "url-decode", title: "URL 解码", subtitle: "编码转换", icon: "link.badge.plus", command: .transformText(.urlDecode)),
             Item(id: "check-updates", title: "检查更新…", subtitle: "NotepadPlus", icon: "arrow.down.circle", command: .checkForUpdates),
             Item(id: "line", title: "跳转到行…", subtitle: "搜索", icon: "text.line.first.and.arrowtriangle.forward", command: .goToLine),
             Item(id: "next", title: "下一个标签页", subtitle: "视图", icon: "arrow.right", command: .nextTab),
@@ -2480,6 +2337,9 @@ private struct CommandPaletteView: View {
             Item(id: "markdown", title: "Markdown 预览", subtitle: "视图", icon: "text.document", command: .toggleMarkdownPreview),
             Item(id: "column", title: "列模式", subtitle: "视图", icon: "rectangle.split.3x1", command: .toggleColumnMode),
             Item(id: "format", title: "格式化 JSON", subtitle: "格式", icon: "curlybraces", command: .native(.formatJSON)),
+            Item(id: "json-copy-path", title: "复制当前 JSONPath", subtitle: "格式", icon: "point.3.connected.trianglepath.dotted", command: .native(.copyCurrentJSONPath)),
+            Item(id: "jump-bracket", title: "跳转到匹配括号", subtitle: "导航", icon: "arrow.left.arrow.right", command: .native(.jumpToMatchingBracket)),
+            Item(id: "select-bracket-block", title: "选中当前括号块", subtitle: "编辑", icon: "selection.pin.in.out", command: .native(.selectBracketBlock)),
             Item(id: "json-path", title: "JSONPath 查询", subtitle: "格式", icon: "point.3.connected.trianglepath.dotted", command: .showJSONPath),
             Item(id: "json-validate", title: "JSON 错误定位", subtitle: "格式", icon: "exclamationmark.triangle", command: .validateJSON),
             Item(id: "json-tree", title: "JSON 树视图", subtitle: "格式", icon: "list.bullet.indent", command: .showJSONTree),
@@ -2487,6 +2347,11 @@ private struct CommandPaletteView: View {
             Item(id: "fold", title: "折叠当前括号", subtitle: "格式", icon: "chevron.down.square", command: .native(.foldCurrentJSON)),
             Item(id: "foldall", title: "折叠全部 JSON", subtitle: "格式", icon: "rectangle.compress.vertical", command: .native(.foldAllJSON)),
             Item(id: "unfoldall", title: "展开全部 JSON", subtitle: "格式", icon: "rectangle.expand.vertical", command: .native(.unfoldAllJSON)),
+            Item(id: "sql-format", title: "格式化 SQL", subtitle: "SQL", icon: "cylinder.split.1x2", command: .native(.formatSQL)),
+            Item(id: "sql-minify", title: "压缩 SQL 为单行", subtitle: "SQL", icon: "arrow.down.right.and.arrow.up.left", command: .native(.minifySQL)),
+            Item(id: "sql-upper", title: "SQL 关键字大写", subtitle: "SQL", icon: "textformat.size.larger", command: .native(.uppercaseSQLKeywords)),
+            Item(id: "sql-lower", title: "SQL 关键字小写", subtitle: "SQL", icon: "textformat.size.smaller", command: .native(.lowercaseSQLKeywords)),
+            Item(id: "sql-validate", title: "校验 SQL 引号与括号", subtitle: "SQL", icon: "checkmark.shield", command: .native(.validateSQL)),
             Item(id: "duplicate", title: "复制行", subtitle: "编辑 · 行操作", icon: "plus.square.on.square", command: .editLine(.duplicate)),
             Item(id: "delete-line", title: "删除行", subtitle: "编辑 · 行操作", icon: "trash", command: .editLine(.delete)),
             Item(id: "move-up", title: "上移行", subtitle: "编辑 · 行操作", icon: "arrow.up", command: .editLine(.moveUp)),
@@ -2925,6 +2790,66 @@ private struct GoToLineSheet: View {
     private func go() {
         guard let destination = Int(line) else { return }
         document.goToLine(destination)
+        isPresented = false
+    }
+}
+
+private struct LineAffixSheet: View {
+    @ObservedObject var document: EditorDocument
+    @ObservedObject var workspace: WorkspaceStore
+    @Binding var isPresented: Bool
+    @State private var prefix = ""
+    @State private var suffix = ""
+    @State private var skipEmptyLines = true
+    @FocusState private var focusedField: Field?
+    private enum Field { case prefix, suffix }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("行首/行尾批量添加")
+                .font(.title3.bold())
+            Text(document.selection.length > 0
+                 ? "将作用于当前选中行；留空表示不添加。"
+                 : "未选中内容，将作用于当前文档全部行；留空表示不添加。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("行首前缀").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                TextField("例如：-  或  '", text: $prefix)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .prefix)
+                    .onSubmit { apply() }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("行尾后缀").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                TextField("例如：,  或  ';", text: $suffix)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .suffix)
+                    .onSubmit { apply() }
+            }
+            Toggle("跳过空行", isOn: $skipEmptyLines)
+            HStack {
+                Spacer()
+                Button("取消") { isPresented = false }
+                Button("应用", action: apply)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .disabled(prefix.isEmpty && suffix.isEmpty)
+            }
+        }
+        .padding(22)
+        .frame(width: 380)
+        .onAppear { focusedField = .prefix }
+    }
+
+    private func apply() {
+        guard !prefix.isEmpty || !suffix.isEmpty else { return }
+        workspace.applyLineAffixes(
+            to: document,
+            prefix: prefix,
+            suffix: suffix,
+            skipEmptyLines: skipEmptyLines
+        )
         isPresented = false
     }
 }

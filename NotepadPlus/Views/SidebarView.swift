@@ -46,9 +46,7 @@ struct SidebarView: View {
             .background(EditorChrome.background)
         }
         .background(EditorChrome.background)
-        .navigationTitle("NotepadPlus")
-        .toolbarBackground(EditorChrome.background, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             if expandedGroupIDs.isEmpty {
                 expandedGroupIDs = Set(workspace.documentGroups.map(\.id))

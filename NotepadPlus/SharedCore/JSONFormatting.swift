@@ -120,6 +120,247 @@ public enum JSONFormatter {
         )
     }
 
+    /// Strips `//` and `/* */` JSONC comments in a single UTF-8 pass while
+    /// preserving string literals verbatim (no regex backtracking).
+    public static func stripComments(_ source: String) -> String {
+        guard source.utf8.contains(0x2F) else { return source }
+        var copy = source
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { bytes -> String in
+            let n = bytes.count
+            var out: [UInt8] = []
+            out.reserveCapacity(n)
+            var i = 0
+            var inString = false
+            var escaped = false
+            while i < n {
+                let b = bytes[i]
+                if inString {
+                    out.append(b)
+                    if escaped { escaped = false }
+                    else if b == 0x5C { escaped = true }
+                    else if b == 0x22 { inString = false }
+                    i += 1
+                    continue
+                }
+                if b == 0x22 {
+                    inString = true
+                    out.append(b)
+                    i += 1
+                    continue
+                }
+                if b == 0x2F, i + 1 < n {
+                    if bytes[i + 1] == 0x2F {
+                        i += 2
+                        while i < n && bytes[i] != 0x0A { i += 1 }
+                        continue
+                    }
+                    if bytes[i + 1] == 0x2A {
+                        i += 2
+                        while i + 1 < n && !(bytes[i] == 0x2A && bytes[i + 1] == 0x2F) {
+                            if bytes[i] == 0x0A { out.append(0x0A) }
+                            i += 1
+                        }
+                        i = min(n, i + 2)
+                        continue
+                    }
+                }
+                out.append(b)
+                i += 1
+            }
+            return String(decoding: out, as: UTF8.self)
+        } ?? source
+    }
+
+    /// Escapes a JSON string payload in a single pass (`\`, `"`, `\n`, `\r`, `\t`).
+    public static func escapeString(_ source: String) -> String {
+        var out = String()
+        out.reserveCapacity(source.count + min(source.count / 8, 4096))
+        for scalar in source.unicodeScalars {
+            switch scalar {
+            case "\\": out.append("\\\\")
+            case "\"": out.append("\\\"")
+            case "\n": out.append("\\n")
+            case "\r": out.append("\\r")
+            case "\t": out.append("\\t")
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    /// Unescapes a JSON-escaped string in a single pass (`\"`, `\\`, `\n`, `\r`, `\t`, `\/`, `\uXXXX`).
+    public static func unescapeString(_ source: String) -> String {
+        var out = String()
+        out.reserveCapacity(source.count)
+        let scalars = Array(source.unicodeScalars)
+        let n = scalars.count
+        var i = 0
+        while i < n {
+            let sc = scalars[i]
+            if sc == "\\", i + 1 < n {
+                let next = scalars[i + 1]
+                switch next {
+                case "\"": out.append("\""); i += 2; continue
+                case "\\": out.append("\\"); i += 2; continue
+                case "/": out.append("/"); i += 2; continue
+                case "n": out.append("\n"); i += 2; continue
+                case "r": out.append("\r"); i += 2; continue
+                case "t": out.append("\t"); i += 2; continue
+                case "b": out.append("\u{08}"); i += 2; continue
+                case "f": out.append("\u{0C}"); i += 2; continue
+                case "u" where i + 5 < n:
+                    let hex = String(String.UnicodeScalarView(scalars[(i + 2)..<(i + 6)]))
+                    if let code = UInt32(hex, radix: 16), let decoded = UnicodeScalar(code) {
+                        out.unicodeScalars.append(decoded)
+                        i += 6
+                        continue
+                    }
+                default:
+                    break
+                }
+            }
+            out.unicodeScalars.append(sc)
+            i += 1
+        }
+        return out
+    }
+
+    /// Computes the JSONPath (e.g. `$.records[42].name`) at `targetUTF16` using
+    /// a single streaming UTF-8 pass without building any AST or dictionary tree.
+    /// Runs in a few milliseconds even on multi-megabyte JSON documents.
+    public static func jsonPath(in source: String, atUTF16Offset targetUTF16: Int) -> String? {
+        var copy = source
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { bytes -> String? in
+            enum Frame {
+                case object(currentKey: String?, expectingKey: Bool)
+                case array(index: Int, expectingElement: Bool)
+            }
+            let n = bytes.count
+            let clampedTarget = max(0, targetUTF16)
+            var stack: [Frame] = []
+            var i = 0
+            var utf16 = 0
+            var sawRoot = false
+
+            @inline(__always) func advance(_ b: UInt8) {
+                if b & 0xC0 != 0x80 { utf16 += b >= 0xF0 ? 2 : 1 }
+            }
+
+            while i < n && utf16 <= clampedTarget {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    advance(b); i += 1; continue
+                }
+                // Skip JSONC comments
+                if b == 0x2F, i + 1 < n {
+                    if bytes[i + 1] == 0x2F {
+                        while i < n && bytes[i] != 0x0A { advance(bytes[i]); i += 1 }
+                        continue
+                    } else if bytes[i + 1] == 0x2A {
+                        advance(bytes[i]); advance(bytes[i + 1]); i += 2
+                        while i + 1 < n && !(bytes[i] == 0x2A && bytes[i + 1] == 0x2F) {
+                            advance(bytes[i]); i += 1
+                        }
+                        if i + 1 < n { advance(bytes[i]); advance(bytes[i + 1]); i += 2 }
+                        continue
+                    }
+                }
+                if b == 0x22 { // '"'
+                    let strStartByte = i + 1
+                    advance(b); i += 1
+                    var escaped = false
+                    while i < n {
+                        let c = bytes[i]
+                        advance(c); i += 1
+                        if escaped { escaped = false }
+                        else if c == 0x5C { escaped = true }
+                        else if c == 0x22 { break }
+                    }
+                    let strEndByte = max(strStartByte, i - 1)
+                    if let last = stack.last {
+                        switch last {
+                        case .object(_, true):
+                            let rawKey = String(decoding: bytes[strStartByte..<strEndByte], as: UTF8.self)
+                            let key = rawKey.contains("\\") ? unescapeString(rawKey) : rawKey
+                            stack[stack.count - 1] = .object(currentKey: key, expectingKey: false)
+                        case .array(let idx, true):
+                            stack[stack.count - 1] = .array(index: idx, expectingElement: false)
+                        default:
+                            break
+                        }
+                    }
+                    continue
+                }
+                if b == 0x7B { // '{'
+                    sawRoot = true
+                    if case .array(let idx, true) = stack.last {
+                        stack[stack.count - 1] = .array(index: idx, expectingElement: false)
+                    }
+                    stack.append(.object(currentKey: nil, expectingKey: true))
+                    advance(b); i += 1; continue
+                }
+                if b == 0x5B { // '['
+                    sawRoot = true
+                    if case .array(let idx, true) = stack.last {
+                        stack[stack.count - 1] = .array(index: idx, expectingElement: false)
+                    }
+                    stack.append(.array(index: 0, expectingElement: true))
+                    advance(b); i += 1; continue
+                }
+                if b == 0x7D || b == 0x5D { // '}' or ']'
+                    if utf16 < clampedTarget, !stack.isEmpty {
+                        stack.removeLast()
+                    }
+                    advance(b); i += 1; continue
+                }
+                if b == 0x2C { // ','
+                    if let last = stack.last {
+                        switch last {
+                        case .object:
+                            stack[stack.count - 1] = .object(currentKey: nil, expectingKey: true)
+                        case .array(let idx, _):
+                            stack[stack.count - 1] = .array(index: idx + 1, expectingElement: true)
+                        }
+                    }
+                    advance(b); i += 1; continue
+                }
+                if b == 0x3A { // ':'
+                    advance(b); i += 1; continue
+                }
+                // Scalar value token (number / true / false / null)
+                if case .array(let idx, true) = stack.last {
+                    stack[stack.count - 1] = .array(index: idx, expectingElement: false)
+                }
+                advance(b); i += 1
+            }
+
+            guard sawRoot else { return nil }
+            var path = "$"
+            for frame in stack {
+                switch frame {
+                case .object(let key?, _):
+                    let needsBracket = key.isEmpty || key.utf8.contains { byte in
+                        !((byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+                          || (byte >= 0x30 && byte <= 0x39) || byte == 0x5F || byte == 0x24)
+                    }
+                    if needsBracket {
+                        let escapedKey = key.replacingOccurrences(of: "'", with: "\\'")
+                        path += "['\(escapedKey)']"
+                    } else {
+                        path += ".\(key)"
+                    }
+                case .object(nil, _):
+                    break
+                case .array(let index, _):
+                    path += "[\(index)]"
+                }
+            }
+            return path
+        } ?? nil
+    }
+
     /// Formats `fragment` while keeping its leading/trailing whitespace, so a
     /// formatted selection does not merge with adjacent lines.
     public static func formatFragment(
