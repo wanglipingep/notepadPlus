@@ -147,6 +147,22 @@ struct SettingsView: View {
                     Stepper("制表符宽度：\(preferences.tabWidth)", value: $preferences.tabWidth, in: 2...8)
                     Toggle("自动保存已有文件", isOn: $preferences.autoSave)
                     Toggle("自动检查更新", isOn: $preferences.autoCheckUpdates)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("版本更新")
+                            Text("当前版本 v\(UpdateChecker.shared.currentDisplayVersion)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("立即检查更新") {
+                            close()
+                            DispatchQueue.main.async {
+                                UpdateChecker.shared.checkNow(showPanel: true)
+                            }
+                        }
+                        .buttonStyle(EditorActionButtonStyle())
+                    }
                 }
 
                 Section("键盘") {

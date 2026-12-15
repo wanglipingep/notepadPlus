@@ -1,0 +1,10 @@
+Executable=/private/tmp/notepadplus-package.ANlChz/volume/NotepadPlus.app/Contents/MacOS/NotepadPlus
+Identifier=com.wanglp.notepadplus
+Format=app bundle with Mach-O universal (x86_64 arm64)
+CodeDirectory v=20500 size=19607 flags=0x10002(adhoc,runtime) hashes=602+7 location=embedded
+Signature=adhoc
+Info.plist entries=38
+TeamIdentifier=not set
+Runtime Version=27.2.0
+Sealed Resources version=2 rules=13 files=4
+# designated => cdhash H"f654994bc9674a9d07df921989f99fd896b4b391" or cdhash H"ad7b8ae8ccf592e2d9b08a0d399cd07ec4d3cd0e"

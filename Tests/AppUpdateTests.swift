@@ -117,4 +117,103 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertTrue(AppUpdateCore.shouldPrompt(for: next, currentVersion: "2.9.8", currentBuild: 29, skippedIdentifier: skipped))
         XCTAssertTrue(AppUpdateCore.shouldPrompt(for: rebuild, currentVersion: "2.9.8", currentBuild: 29, skippedIdentifier: skipped))
     }
+
+    func testParsesManifestMetadataDateAndSHA256() throws {
+        let validHash = String(repeating: "a1", count: 32)
+        let json = """
+        {"version": "2.9.14", "build": 35, "releaseDate": "2026-12-15",
+         "pageURL": "https://wanglp.cn:8081/notepadplus/download/",
+         "downloadURL": "NotepadPlus-2.9.14-universal.dmg",
+         "sha256": "\(validHash)",
+         "notes": "新增 **更新弹窗**：支持 `SHA-256` 校验。"}
+        """
+        let release = try XCTUnwrap(AppUpdateCore.parseManifest(Data(json.utf8), defaultPageURL: pageURL))
+        XCTAssertEqual(release.releaseDate, "2026-12-15")
+        XCTAssertEqual(release.sha256, validHash)
+        XCTAssertEqual(
+            release.resolvedGitHubURL.absoluteString,
+            "https://github.com/wanglipingep/notepadPlus/releases/tag/NotepadPlus-2.9.14"
+        )
+    }
+
+    func testParsesGitHubReleaseFallback() throws {
+        let validHash = String(repeating: "ef", count: 32)
+        let json = """
+        {
+          "tag_name": "NotepadPlus-2.9.14",
+          "name": "NotepadPlus 2.9.14 (Build 35)",
+          "html_url": "https://github.com/wanglipingep/notepadPlus/releases/tag/NotepadPlus-2.9.14",
+          "published_at": "2026-12-15T13:40:00Z",
+          "body": "### 新特性\\n- **自动更新卡片**：支持进度条与 `SHA-256` 校验。\\n\\n### 安装包校验\\n- SHA-256：`\(validHash)`",
+          "assets": [
+            {"name": "latest.json", "browser_download_url": "https://example.com/latest.json"},
+            {"name": "NotepadPlus-2.9.14-universal.dmg", "browser_download_url": "https://example.com/NotepadPlus-2.9.14-universal.dmg"}
+          ]
+        }
+        """
+        let release = try XCTUnwrap(AppUpdateCore.parseGitHubRelease(Data(json.utf8), defaultPageURL: pageURL))
+        XCTAssertEqual(release.version, "2.9.14")
+        XCTAssertEqual(release.build, 35)
+        XCTAssertEqual(release.releaseDate, "2026-12-15")
+        XCTAssertEqual(release.sha256, validHash)
+        XCTAssertEqual(release.downloadURL?.absoluteString, "https://example.com/NotepadPlus-2.9.14-universal.dmg")
+        XCTAssertEqual(release.githubURL?.absoluteString, "https://github.com/wanglipingep/notepadPlus/releases/tag/NotepadPlus-2.9.14")
+    }
+
+    func testParsesReleaseNoteItemsAndInlineCodeSegments() {
+        let notes = """
+        ### 核心优化
+        - **任务日志守护**：通过 `task_log_guard` 与 `am log-guard` 监控日志。
+        - 修复 `UITextView` 滚动回跳问题。
+        ### 安装包校验
+        - SHA-256: abcdef
+        """
+        let items = AppUpdateCore.parseReleaseNoteItems(from: notes)
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(items[0], .section(id: 0, title: "核心优化"))
+        XCTAssertEqual(items[1], .bullet(id: 1, title: "任务日志守护", body: "通过 `task_log_guard` 与 `am log-guard` 监控日志。"))
+        XCTAssertEqual(items[2], .bullet(id: 2, title: nil, body: "修复 `UITextView` 滚动回跳问题。"))
+
+        let segments = AppUpdateCore.parseInlineSegments("通过 `task_log_guard` 支持 **自动校验** 功能")
+        XCTAssertEqual(segments, [
+            .text("通过 "),
+            .code("task_log_guard"),
+            .text(" 支持 "),
+            .bold("自动校验"),
+            .text(" 功能")
+        ])
+    }
+
+    func testDownloadCandidatesPreferOfficialWanglpThenFallbackToGitHub() {
+        // Even when metadata came from GitHub Release API, official wanglp.cn/download/ is tried first.
+        let fromGitHub = AppUpdateRelease(
+            version: "2.9.13",
+            build: 34,
+            downloadURL: URL(string: "https://github.com/wanglipingep/notepadPlus/releases/download/NotepadPlus-2.9.13/NotepadPlus-2.9.13-universal.dmg"),
+            pageURL: pageURL,
+            notes: nil
+        )
+        let candidates = fromGitHub.downloadCandidates
+        XCTAssertEqual(candidates.count, 2)
+        XCTAssertEqual(candidates[0].source, .official)
+        XCTAssertEqual(
+            candidates[0].url.absoluteString,
+            "https://wanglp.cn:8081/notepadplus/download/NotepadPlus-2.9.13-universal.dmg"
+        )
+        XCTAssertEqual(candidates[1].source, .github)
+        XCTAssertEqual(
+            candidates[1].url.absoluteString,
+            "https://github.com/wanglipingep/notepadPlus/releases/download/NotepadPlus-2.9.13/NotepadPlus-2.9.13-universal.dmg"
+        )
+
+        // When metadata came from wanglp.cn latest.json, official URL stays first and GitHub DMG is synthesized as fallback.
+        let fromOfficial = AppUpdateRelease(
+            version: "2.9.13",
+            build: 34,
+            downloadURL: URL(string: "https://wanglp.cn:8081/notepadplus/download/NotepadPlus-2.9.13-universal.dmg"),
+            pageURL: pageURL,
+            notes: nil
+        )
+        XCTAssertEqual(fromOfficial.downloadCandidates, candidates)
+    }
 }

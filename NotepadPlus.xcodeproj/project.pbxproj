@@ -27,6 +27,7 @@
 		B00000000000000000000015 /* MarkdownPreviewCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000015 /* MarkdownPreviewCore.swift */; };
 		B00000000000000000000016 /* GroupHierarchy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000016 /* GroupHierarchy.swift */; };
 		B00000000000000000000017 /* HelperToolsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000017 /* HelperToolsViews.swift */; };
+		B00000000000000000000022 /* UpdateModalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000022 /* UpdateModalView.swift */; };
 		B00000000000000000000019 /* WorkspaceDataMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000019 /* WorkspaceDataMigration.swift */; };
 		B0000000000000000000001A /* WorkspaceFileIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001A /* WorkspaceFileIdentity.swift */; };
 		B0000000000000000000001B /* JSONFormatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000001B /* JSONFormatting.swift */; };
@@ -62,6 +63,7 @@
 		C00000000000000000000015 /* MarkdownPreviewCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownPreviewCore.swift; sourceTree = "<group>"; };
 		C00000000000000000000016 /* GroupHierarchy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupHierarchy.swift; sourceTree = "<group>"; };
 		C00000000000000000000017 /* HelperToolsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HelperToolsViews.swift; sourceTree = "<group>"; };
+		C00000000000000000000022 /* UpdateModalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateModalView.swift; sourceTree = "<group>"; };
 		C00000000000000000000019 /* WorkspaceDataMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDataMigration.swift; sourceTree = "<group>"; };
 		C0000000000000000000001A /* WorkspaceFileIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceFileIdentity.swift; sourceTree = "<group>"; };
 		C0000000000000000000001B /* JSONFormatting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONFormatting.swift; sourceTree = "<group>"; };
@@ -150,6 +152,7 @@
 				C0000000000000000000000A /* SettingsView.swift */,
 				C0000000000000000000000B /* RootView.swift */,
 				C00000000000000000000017 /* HelperToolsViews.swift */,
+				C00000000000000000000022 /* UpdateModalView.swift */,
 				C0000000000000000000001D /* FileCompareView.swift */,
 			);
 			path = Views;
@@ -271,6 +274,7 @@
 				B0000000000000000000000F /* KeyboardShortcutMonitor.swift in Sources */,
 				B00000000000000000000014 /* JSONFeatures.swift in Sources */,
 				B00000000000000000000017 /* HelperToolsViews.swift in Sources */,
+				B00000000000000000000022 /* UpdateModalView.swift in Sources */,
 				B0000000000000000000001D /* FileCompareView.swift in Sources */,
 				B0000000000000000000001E /* AppActivity.swift in Sources */,
 				B00000000000000000000020 /* UpdateChecker.swift in Sources */,
@@ -330,7 +334,7 @@
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = NotepadPlus/NotepadPlus.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				"CODE_SIGN_STYLE[sdk=macosx*]" = Manual;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				DEVELOPMENT_ASSET_PATHS = "";
 				"DEVELOPMENT_TEAM[sdk=macosx*]" = "";
 				ENABLE_APP_SANDBOX = NO;
@@ -347,7 +351,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.9.13;
+				MARKETING_VERSION = 2.9.14;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wanglp.notepadplus;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = "";
@@ -367,7 +371,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = NotepadPlus/NotepadPlus.entitlements;
 				"CODE_SIGN_STYLE[sdk=macosx*]" = Automatic;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = XDB37FJW2A;
 				ENABLE_APP_SANDBOX = NO;
@@ -384,7 +388,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.9.13;
+				MARKETING_VERSION = 2.9.14;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wanglp.notepadplus;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

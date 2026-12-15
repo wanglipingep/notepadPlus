@@ -162,6 +162,7 @@ struct RootView: View {
                 fileCompareFloatingOverlay
                 settingsFloatingOverlay
                 releaseNotesFloatingOverlay
+                updateFloatingOverlay
             }
             #if targetEnvironment(macCatalyst)
             .background(DetailOriginReporter())
@@ -297,29 +298,6 @@ struct RootView: View {
             )
             .alert(item: $workspace.externalFileChange) { change in
                 externalFileChangeAlert(for: change)
-            }
-            .alert(
-                updateAlertTitle,
-                isPresented: Binding(
-                    get: { updateChecker.prompt != nil },
-                    set: { if !$0 { updateChecker.prompt = nil } }
-                ),
-                presenting: updateChecker.prompt
-            ) { prompt in
-                switch prompt {
-                case .available(let release):
-                    Button(preferences.tr("前往下载页", "Open Download Page")) {
-                        updateChecker.openDownloadPage(for: release)
-                    }
-                    Button(preferences.tr("跳过此版本", "Skip This Version")) {
-                        updateChecker.skip(release)
-                    }
-                    Button(preferences.tr("稍后提醒", "Remind Me Later"), role: .cancel) {}
-                case .upToDate, .unavailable:
-                    Button(preferences.tr("好", "OK"), role: .cancel) {}
-                }
-            } message: { prompt in
-                Text(updateAlertMessage(for: prompt))
             }
             .alert(
                 preferences.tr("建议先安装 NotepadPlus", "Install NotepadPlus"),
@@ -518,6 +496,8 @@ struct RootView: View {
             documentCommandBarTitle
 
             Spacer(minLength: 8)
+
+            UpdateToolbarPill(updateChecker: updateChecker)
 
             commandBarGroup {
                 ForEach(preferences.toolbarItems) { item in
@@ -818,6 +798,7 @@ struct RootView: View {
                 Button("命令面板…") { isCommandPalettePresented = true }
             }
             Divider()
+            Button("检查更新…") { handle(.checkForUpdates) }
             Button("配置工具栏…") { isToolbarCustomizationPresented = true }
             Button("恢复默认工具栏") { preferences.resetToolbarItems() }
         } label: {
@@ -940,30 +921,11 @@ struct RootView: View {
         }
     }
 
-    private var updateAlertTitle: String {
-        switch updateChecker.prompt {
-        case .available: preferences.tr("发现新版本", "Update Available")
-        case .upToDate: preferences.tr("已是最新版本", "You're Up to Date")
-        case .unavailable: preferences.tr("暂时无法检查更新", "Can't Check for Updates Right Now")
-        case nil: ""
-        }
-    }
-
-    private func updateAlertMessage(for prompt: UpdateChecker.Prompt) -> String {
-        switch prompt {
-        case .available(let release):
-            let summary = preferences.tr(
-                "当前版本 \(updateChecker.currentVersion)，新版本 \(release.displayVersion) 已发布。",
-                "You have \(updateChecker.currentVersion); \(release.displayVersion) is available."
-            )
-            return release.notes.map { summary + "\n\n" + $0 } ?? summary
-        case .upToDate(let current):
-            return preferences.tr("NotepadPlus \(current) 是当前最新版本。", "NotepadPlus \(current) is the latest version.")
-        case .unavailable:
-            return preferences.tr(
-                "暂时连不上更新服务器，可能是网络未连接。这不影响 NotepadPlus 的正常使用，稍后会自动再试。",
-                "The update server can't be reached right now, possibly because you're offline. NotepadPlus works as usual and will try again later."
-            )
+    @ViewBuilder
+    private var updateFloatingOverlay: some View {
+        if updateChecker.isPanelPresented {
+            UpdateModalView(updateChecker: updateChecker)
+                .zIndex(70)
         }
     }
 

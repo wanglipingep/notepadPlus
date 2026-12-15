@@ -66,6 +66,21 @@ public enum AppUpdateTiming {
     }
 }
 
+public struct AppUpdateDownloadCandidate: Equatable {
+    public enum Source: String, Equatable {
+        case official = "官网"
+        case github = "GitHub 备用源"
+    }
+
+    public let source: Source
+    public let url: URL
+
+    public init(source: Source, url: URL) {
+        self.source = source
+        self.url = url
+    }
+}
+
 /// The release currently offered on the download page.
 public struct AppUpdateRelease: Equatable {
     public let version: String
@@ -73,13 +88,28 @@ public struct AppUpdateRelease: Equatable {
     public let downloadURL: URL?
     public let pageURL: URL
     public let notes: String?
+    public let releaseDate: String?
+    public let sha256: String?
+    public let githubURL: URL?
 
-    public init(version: String, build: Int?, downloadURL: URL?, pageURL: URL, notes: String?) {
+    public init(
+        version: String,
+        build: Int?,
+        downloadURL: URL?,
+        pageURL: URL,
+        notes: String?,
+        releaseDate: String? = nil,
+        sha256: String? = nil,
+        githubURL: URL? = nil
+    ) {
         self.version = version
         self.build = build
         self.downloadURL = downloadURL
         self.pageURL = pageURL
         self.notes = notes
+        self.releaseDate = releaseDate
+        self.sha256 = sha256
+        self.githubURL = githubURL
     }
 
     /// What "跳过此版本" remembers. A rebuild of the same version under a new
@@ -92,6 +122,61 @@ public struct AppUpdateRelease: Equatable {
 
     public var displayVersion: String {
         build.map { "\(version)（Build \($0)）" } ?? version
+    }
+
+    public var resolvedGitHubURL: URL {
+        if let githubURL { return githubURL }
+        return URL(string: "https://github.com/wanglipingep/notepadPlus/releases/tag/NotepadPlus-\(version)")
+            ?? URL(string: "https://github.com/wanglipingep/notepadPlus/releases")!
+    }
+
+    /// Ordered download sources: always try `https://wanglp.cn:8081/notepadplus/download/`
+    /// first, then automatically fall back to the GitHub Release DMG asset.
+    public var downloadCandidates: [AppUpdateDownloadCandidate] {
+        let dmgFilename = "NotepadPlus-\(version)-universal.dmg"
+        let defaultOfficialBase = URL(string: "https://wanglp.cn:8081/notepadplus/download/")!
+        let defaultOfficialDMG = defaultOfficialBase.appendingPathComponent(dmgFilename)
+        let defaultGitHubDMG = URL(
+            string: "https://github.com/wanglipingep/notepadPlus/releases/download/NotepadPlus-\(version)/\(dmgFilename)"
+        )
+
+        var candidates: [AppUpdateDownloadCandidate] = []
+        func appendUnique(_ source: AppUpdateDownloadCandidate.Source, _ url: URL?) {
+            guard let url, !candidates.contains(where: { $0.url == url }) else { return }
+            candidates.append(AppUpdateDownloadCandidate(source: source, url: url))
+        }
+
+        // 1. Primary: always prefer wanglp.cn:8081/notepadplus/download/
+        if let downloadURL, downloadURL.host?.lowercased() == "wanglp.cn" {
+            appendUnique(.official, downloadURL)
+        } else {
+            appendUnique(.official, defaultOfficialDMG)
+        }
+
+        // 2. Fallback: GitHub Releases DMG asset
+        if let downloadURL, downloadURL.host?.lowercased() != "wanglp.cn" {
+            appendUnique(.github, downloadURL)
+        }
+        appendUnique(.github, defaultGitHubDMG)
+
+        return candidates
+    }
+}
+
+public enum AppUpdateNoteSegment: Equatable {
+    case text(String)
+    case bold(String)
+    case code(String)
+}
+
+public enum AppUpdateNoteItem: Equatable, Identifiable {
+    case section(id: Int, title: String)
+    case bullet(id: Int, title: String?, body: String)
+
+    public var id: Int {
+        switch self {
+        case .section(let id, _), .bullet(let id, _, _): id
+        }
     }
 }
 
@@ -108,8 +193,11 @@ public enum AppUpdateCore {
         struct Manifest: Decodable {
             let version: String
             let build: Int?
+            let releaseDate: String?
             let pageURL: String?
             let downloadURL: String?
+            let sha256: String?
+            let githubURL: String?
             let notes: String?
         }
         guard let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
@@ -117,13 +205,167 @@ public enum AppUpdateCore {
         else { return nil }
         let pageURL = manifest.pageURL.flatMap { URL(string: $0, relativeTo: defaultPageURL)?.absoluteURL } ?? defaultPageURL
         let notes = manifest.notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let releaseDate = manifest.releaseDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sha256 = manifest.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let validSHA256 = sha256.flatMap { $0.count == 64 && $0.allSatisfy(\.isHexDigit) ? $0 : nil }
         return AppUpdateRelease(
             version: manifest.version.trimmingCharacters(in: .whitespaces),
             build: manifest.build,
             downloadURL: manifest.downloadURL.flatMap { URL(string: $0, relativeTo: pageURL)?.absoluteURL },
             pageURL: pageURL,
-            notes: notes?.isEmpty == false ? notes : nil
+            notes: notes?.isEmpty == false ? notes : nil,
+            releaseDate: releaseDate?.isEmpty == false ? releaseDate : nil,
+            sha256: validSHA256,
+            githubURL: manifest.githubURL.flatMap { URL(string: $0) }
         )
+    }
+
+    /// Parses GitHub Releases API `/releases/latest` JSON as a resilient fallback
+    /// when `wanglp.cn` is unreachable or behind a local firewall.
+    public static func parseGitHubRelease(_ data: Data, defaultPageURL: URL) -> AppUpdateRelease? {
+        struct Asset: Decodable {
+            let name: String
+            let browser_download_url: String
+        }
+        struct GHRelease: Decodable {
+            let tag_name: String
+            let name: String?
+            let html_url: String?
+            let published_at: String?
+            let body: String?
+            let assets: [Asset]?
+        }
+        guard let gh = try? JSONDecoder().decode(GHRelease.self, from: data) else { return nil }
+        guard let versionMatch = matches(of: #"(\d+(?:\.\d+)+)"#, in: gh.tag_name).first,
+              versionMatch.count >= 2,
+              AppVersion(versionMatch[1]) != nil
+        else { return nil }
+        let version = versionMatch[1]
+
+        let combinedMeta = [gh.name ?? "", gh.body ?? ""].joined(separator: "\n")
+        let build = matches(of: #"Build\s*(\d+)"#, in: combinedMeta)
+            .first.flatMap { $0.count == 2 ? Int($0[1]) : nil }
+
+        let sha256 = matches(of: #"SHA-?256[：:\s`]*([0-9a-fA-F]{64})"#, in: gh.body ?? "")
+            .first.flatMap { $0.count == 2 ? $0[1].lowercased() : nil }
+
+        let releaseDate: String? = gh.published_at.flatMap { raw in
+            let prefix = String(raw.prefix(10))
+            return prefix.count == 10 ? prefix : nil
+        }
+
+        let dmgAsset = gh.assets?.first(where: { $0.name.lowercased().hasSuffix("-universal.dmg") })
+            ?? gh.assets?.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
+        let downloadURL = dmgAsset.flatMap { URL(string: $0.browser_download_url) }
+        let githubURL = gh.html_url.flatMap { URL(string: $0) }
+        let trimmedBody = gh.body?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return AppUpdateRelease(
+            version: version,
+            build: build,
+            downloadURL: downloadURL,
+            pageURL: githubURL ?? defaultPageURL,
+            notes: trimmedBody?.isEmpty == false ? trimmedBody : nil,
+            releaseDate: releaseDate,
+            sha256: sha256,
+            githubURL: githubURL
+        )
+    }
+
+    /// Parses newline-separated changelog notes (either `latest.json` plain bullets
+    /// or GitHub Release Markdown) into structured sections and bullet items.
+    public static func parseReleaseNoteItems(from notes: String) -> [AppUpdateNoteItem] {
+        var items: [AppUpdateNoteItem] = []
+        var nextID = 0
+        for rawLine in notes.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("## ") { continue }
+            if trimmed.hasPrefix("### ") {
+                let heading = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                if heading.contains("安装包校验") || heading.contains("发布记录") {
+                    break
+                }
+                if !heading.isEmpty {
+                    items.append(.section(id: nextID, title: heading))
+                    nextID += 1
+                }
+                continue
+            }
+            let content: String
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                content = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else {
+                content = trimmed
+            }
+            guard !content.isEmpty else { continue }
+            // Split leading `**Title**：body` or `**Title**: body` into a headline + detail.
+            if content.hasPrefix("**"),
+               let closeRange = content.range(of: "**", range: content.index(content.startIndex, offsetBy: 2)..<content.endIndex) {
+                let title = String(content[content.index(content.startIndex, offsetBy: 2)..<closeRange.lowerBound])
+                    .trimmingCharacters(in: .whitespaces)
+                var remainder = String(content[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if remainder.hasPrefix("：") || remainder.hasPrefix(":") {
+                    remainder = String(remainder.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    if !title.isEmpty && !remainder.isEmpty {
+                        items.append(.bullet(id: nextID, title: title, body: remainder))
+                        nextID += 1
+                        continue
+                    }
+                }
+            }
+            items.append(.bullet(id: nextID, title: nil, body: content))
+            nextID += 1
+        }
+        return items
+    }
+
+    /// Splits inline Markdown `**bold**` and `` `code` `` spans for rich badge rendering.
+    public static func parseInlineSegments(_ text: String) -> [AppUpdateNoteSegment] {
+        var result: [AppUpdateNoteSegment] = []
+        var buffer = ""
+        var index = text.startIndex
+        let end = text.endIndex
+
+        func flushBuffer() {
+            if !buffer.isEmpty {
+                result.append(.text(buffer))
+                buffer = ""
+            }
+        }
+
+        while index < end {
+            if text[index] == "`" {
+                let next = text.index(after: index)
+                if next < end, let close = text[next..<end].firstIndex(of: "`") {
+                    let codeText = String(text[next..<close])
+                    if !codeText.isEmpty {
+                        flushBuffer()
+                        result.append(.code(codeText))
+                        index = text.index(after: close)
+                        continue
+                    }
+                }
+            } else if text[index] == "*" {
+                let next = text.index(after: index)
+                if next < end, text[next] == "*" {
+                    let bodyStart = text.index(after: next)
+                    if bodyStart < end, let close = text.range(of: "**", range: bodyStart..<end) {
+                        let boldText = String(text[bodyStart..<close.lowerBound])
+                        if !boldText.isEmpty {
+                            flushBuffer()
+                            result.append(.bold(boldText))
+                            index = close.upperBound
+                            continue
+                        }
+                    }
+                }
+            }
+            buffer.append(text[index])
+            index = text.index(after: index)
+        }
+        flushBuffer()
+        return result
     }
 
     /// Reads the download page (`/notepadplus/download/`). The DMG link
