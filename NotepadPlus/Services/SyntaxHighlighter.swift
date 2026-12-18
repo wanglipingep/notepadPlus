@@ -180,8 +180,9 @@ enum SyntaxHighlighter {
             add(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, role: .string)
             add(#"(?m)#.*$"#, role: .comment)
         case .plainText:
-            add(#"(?m)#.*$"#, role: .comment)
-            add(#"//.*?$|/\*[\s\S]*?\*/"#, role: .comment, options: .anchorsMatchLines)
+            // No lexical rules: `#` and `//` appear mid-line in logs and URLs,
+            // and plain text never gets viewport re-highlighting on scroll.
+            return []
         default:
             add(#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#, role: .string)
             add(#"//.*?$|/\*[\s\S]*?\*/"#, role: .comment, options: .anchorsMatchLines)

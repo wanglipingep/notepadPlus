@@ -319,6 +319,14 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func activate(_ document: EditorDocument) {
+        // Re-activating the already active, visible tab (e.g. clicking search
+        // results in the current document) must not republish workspace state
+        // or rewrite the session archive on every click.
+        if activeDocumentID == document.id, document.isOpenInTabs, !isMarkdownPreviewPresented {
+            if selectedGroupID != document.groupID { selectedGroupID = document.groupID }
+            loadDeferredDocumentIfNeeded(document)
+            return
+        }
         if let activeDocumentID, activeDocumentID != document.id {
             NotificationCenter.default.post(
                 name: .workspaceWillActivateDocument,
@@ -1439,9 +1447,32 @@ final class WorkspaceStore: ObservableObject {
             let match = matches[i]
             let position = lineIndex.lineAndColumn(atUTF16Location: match.location)
             let lineRange = lineIndex.fullLineRange(atZeroBasedLine: position.line - 1)
-            let clippedRange = NSRange(location: lineRange.location, length: min(lineRange.length, 400))
-            let rawLine = nsText.substring(with: clippedRange)
-            let snippet = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lineEnd = NSMaxRange(lineRange)
+            // Center the preview window around the match so hits at column 1,460+
+            // on huge log/SQL lines stay visible and highlighted in the panel.
+            let maxWindow = 280
+            let contextBefore = 80
+            let windowStart: Int
+            let windowEnd: Int
+            if lineRange.length <= maxWindow {
+                windowStart = lineRange.location
+                windowEnd = lineEnd
+            } else {
+                let desiredStart = max(lineRange.location, match.location - contextBefore)
+                let desiredEnd = min(lineEnd, max(desiredStart + maxWindow, NSMaxRange(match) + 40))
+                windowEnd = min(lineEnd, desiredEnd)
+                windowStart = max(lineRange.location, min(desiredStart, windowEnd - maxWindow))
+            }
+            let rawClipped = NSRange(location: windowStart, length: max(0, windowEnd - windowStart))
+            let clippedRange = rawClipped.length > 0 ? nsText.rangeOfComposedCharacterSequences(for: rawClipped) : rawClipped
+            var rawSlice = nsText.substring(with: clippedRange)
+                .trimmingCharacters(in: .newlines)
+            if windowStart == lineRange.location {
+                rawSlice = rawSlice.replacingOccurrences(of: #"^\s+"#, with: "", options: .regularExpression)
+            }
+            let leadingEllipsis = windowStart > lineRange.location ? "…" : ""
+            let trailingEllipsis = windowEnd < lineEnd ? "…" : ""
+            let snippet = "\(leadingEllipsis)\(rawSlice)\(trailingEllipsis)"
             let snippetMatches = (try? SearchEngine.matches(in: snippet, query: query, options: options)) ?? []
             results.append(WorkspaceSearchResult(
                 fileURL: fileURL,

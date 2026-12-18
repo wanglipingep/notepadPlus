@@ -72,8 +72,8 @@ struct FindReplaceBar: View {
             currentMatch = nil
             scheduleCountUpdate(debounceMs: 0)
         }
-        .onChange(of: document.selection) { _, selection in
-            if selection != currentMatch { currentMatch = nil }
+        .onReceive(document.caret.$selection.removeDuplicates()) { selection in
+            if currentMatch != nil, selection != currentMatch { currentMatch = nil }
         }
         .onChange(of: document.contentRevision) { _, _ in
             if selectionScope != nil {
@@ -132,20 +132,22 @@ struct FindReplaceBar: View {
                 findPrevious()
                 return .handled
             }
-            Button {
-                fillQueryFromSelection()
-                scheduleCountUpdate(debounceMs: 0)
-                focusedField = .query
-            } label: { Image(systemName: "text.cursor") }
-            .buttonStyle(EditorActionButtonStyle(compact: true))
-            .disabled(!hasSelection)
-            .accessibilityLabel("选中文本用于查找")
-            .help("选中文本用于查找")
-            Text(matchStatus)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(matches.isEmpty ? Color.secondary : Color.primary)
-                .frame(minWidth: 52)
-                .help("当前匹配 / 匹配总数")
+            CaretObserver(caret: document.caret) {
+                Button {
+                    fillQueryFromSelection()
+                    scheduleCountUpdate(debounceMs: 0)
+                    focusedField = .query
+                } label: { Image(systemName: "text.cursor") }
+                .buttonStyle(EditorActionButtonStyle(compact: true))
+                .disabled(!hasSelection)
+                .accessibilityLabel("选中文本用于查找")
+                .help("选中文本用于查找")
+                Text(matchStatus)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(matches.isEmpty ? Color.secondary : Color.primary)
+                    .frame(minWidth: 52)
+                    .help("当前匹配 / 匹配总数")
+            }
             Button(action: findPrevious) { Image(systemName: "chevron.up") }
                 .buttonStyle(EditorActionButtonStyle(compact: true))
                 .disabled(matches.isEmpty)
@@ -214,17 +216,19 @@ struct FindReplaceBar: View {
             )
             .focused($focusedField, equals: .replacement)
             .onSubmit(replaceCurrent)
-            Button {
-                guard let text = selectedText else { return }
-                state.replacement = SearchEngine.literalReplacement(text, options: state.options)
-                focusedField = .replacement
-                message = "已将选中文本填入替换框"
-            } label: {
-                Label("选中文本作为替换", systemImage: "text.badge.plus")
+            CaretObserver(caret: document.caret) {
+                Button {
+                    guard let text = selectedText else { return }
+                    state.replacement = SearchEngine.literalReplacement(text, options: state.options)
+                    focusedField = .replacement
+                    message = "已将选中文本填入替换框"
+                } label: {
+                    Label("选中文本作为替换", systemImage: "text.badge.plus")
+                }
+                .buttonStyle(EditorActionButtonStyle())
+                .disabled(!hasSelection)
+                .help("先在编辑器中选中文字，再点击此按钮；特殊字符会按原文替换")
             }
-            .buttonStyle(EditorActionButtonStyle())
-            .disabled(!hasSelection)
-            .help("先在编辑器中选中文字，再点击此按钮；特殊字符会按原文替换")
             Button("替换", action: replaceCurrent)
                 .buttonStyle(EditorActionButtonStyle())
                 .disabled(state.query.isEmpty || hasError)
@@ -290,12 +294,14 @@ struct FindReplaceBar: View {
             Toggle("全词匹配", isOn: $state.options.wholeWord)
                 .disabled(state.options.regularExpression)
             Toggle("循环查找", isOn: $state.wrapAround)
-            Toggle("在选区中", isOn: Binding(
-                get: { selectionScope != nil },
-                set: { selectionScope = $0 ? validSelection : nil }
-            ))
-            .disabled(selectionScope == nil && !hasSelection)
-            .help("先选中要处理的区域再开启；查找、计数、标记和替换限定在该区域内")
+            CaretObserver(caret: document.caret) {
+                Toggle("在选区中", isOn: Binding(
+                    get: { selectionScope != nil },
+                    set: { selectionScope = $0 ? validSelection : nil }
+                ))
+                .disabled(selectionScope == nil && !hasSelection)
+                .help("先选中要处理的区域再开启；查找、计数、标记和替换限定在该区域内")
+            }
             if state.options.regularExpression {
                 Toggle("点号匹配换行", isOn: $state.options.dotMatchesNewline)
             }

@@ -137,6 +137,15 @@ struct EditorScreen: View {
     }
 }
 
+struct CaretObserver<Content: View>: View {
+    @ObservedObject var caret: EditorDocument.CaretState
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+    }
+}
+
 private struct FileAccessRecoveryView: View {
     @ObservedObject var document: EditorDocument
     @ObservedObject var workspace: WorkspaceStore
@@ -193,6 +202,7 @@ private struct EditorPane: View {
                 ProgressView(workspace.preferences.tr("正在载入 \(document.title)…", "Loading \(document.title)…"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+            CaretObserver(caret: document.caret) {
             CodeEditorView(
                 text: $document.content,
                 contentRevision: document.contentRevision,
@@ -221,6 +231,7 @@ private struct EditorPane: View {
                 isReadOnly: document.isReadOnly,
                 onJSONNotice: { workspace.showNotice($0) }
             )
+            }
             .ignoresSafeArea(.keyboard, edges: .bottom)
             }
         }
@@ -263,6 +274,7 @@ private struct SecondaryEditorPane: View {
                 ProgressView(workspace.preferences.tr("正在载入 \(document.title)…", "Loading \(document.title)…"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+            CaretObserver(caret: document.caret) {
             CodeEditorView(
                 text: $document.content,
                 contentRevision: document.contentRevision,
@@ -284,6 +296,7 @@ private struct SecondaryEditorPane: View {
                 isReadOnly: document.isReadOnly,
                 onJSONNotice: { workspace.showNotice($0) }
             )
+            }
             }
         }
     }
@@ -1616,15 +1629,15 @@ private struct EditorStatusBar: View {
     var notice: String?
     @State private var bracketMatch: EditorBracketMatchInfo?
 
-    private var position: (line: Int, column: Int) {
-        document.lineAndColumn(atUTF16Location: document.selection.location)
-    }
-
     var body: some View {
         HStack(spacing: 0) {
-            Text(preferences.tr("行 \(position.line)，列 \(position.column)", "Ln \(position.line), Col \(position.column)"))
-            separator
-            Text(preferences.tr("选择 \(document.selection.length)", "Sel \(document.selection.length)"))
+            CaretObserver(caret: document.caret) {
+                let selection = document.selection
+                let position = document.lineAndColumn(atUTF16Location: selection.location)
+                Text(preferences.tr("行 \(position.line)，列 \(position.column)", "Ln \(position.line), Col \(position.column)"))
+                separator
+                Text(preferences.tr("选择 \(selection.length)", "Sel \(selection.length)"))
+            }
             separator
             Text(preferences.tr("\(document.lineCount) 行", "\(document.lineCount) lines"))
             if let bracketMatch {

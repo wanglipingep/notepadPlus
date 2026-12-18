@@ -116,8 +116,21 @@ final class EditorDocument: ObservableObject, Identifiable {
         }
     }
 
+    /// Caret/selection lives outside the document's own publisher: every
+    /// click or arrow key would otherwise re-render the whole editor screen
+    /// (find bar, bottom panel, status bar). Only views wrapped in
+    /// `CaretObserver` refresh on selection changes.
+    final class CaretState: ObservableObject {
+        @Published var selection: NSRange
+
+        init(selection: NSRange) {
+            self.selection = selection
+        }
+    }
+
     let id: UUID
     let chrome: ChromeState
+    let caret: CaretState
 
     @Published var title: String {
         didSet { if chrome.title != title { chrome.title = title } }
@@ -157,7 +170,10 @@ final class EditorDocument: ObservableObject, Identifiable {
     @Published var isDirty: Bool {
         didSet { if chrome.isDirty != isDirty { chrome.isDirty = isDirty } }
     }
-    @Published var selection: NSRange
+    var selection: NSRange {
+        get { caret.selection }
+        set { if caret.selection != newValue { caret.selection = newValue } }
+    }
     // Kept with the document itself so tab switches can read the latest
     // viewport even when the workspace does not publish every scroll event.
     var scrollOffset: CGPoint = .zero
@@ -320,11 +336,11 @@ final class EditorDocument: ObservableObject, Identifiable {
             isReadOnly: isReadOnly,
             isMonitoringTail: isMonitoringTail
         )
+        self.caret = CaretState(selection: selection)
         self.title = title
         self.content = content
         self.fileURL = fileURL
         self.isDirty = isDirty
-        self.selection = selection
         self.bookmarks = bookmarks
         self.groupID = groupID
         self.isPinned = isPinned

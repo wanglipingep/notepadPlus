@@ -19,18 +19,37 @@ private enum EditorPerformance {
 /// TextKit glyph cache, line-number cache, fold state and native undo stack.
 final class EditorHostView: UIView {
     private(set) var activeTextView: LineNumberTextView?
+    let verticalScrollbar = EditorVerticalScrollbar()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addSubview(verticalScrollbar)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        addSubview(verticalScrollbar)
+    }
 
     func attach(_ textView: LineNumberTextView) {
-        if activeTextView === textView, textView.superview === self { return }
+        if activeTextView === textView, textView.superview === self {
+            verticalScrollbar.attach(to: textView)
+            bringSubviewToFront(verticalScrollbar)
+            return
+        }
         if let current = activeTextView, current !== textView, current.superview === self {
+            current.onViewportMetricsChanged = nil
             current.removeFromSuperview()
         }
+        textView.showsVerticalScrollIndicator = false
         textView.frame = bounds
         textView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         if textView.superview !== self {
-            addSubview(textView)
+            insertSubview(textView, belowSubview: verticalScrollbar)
         }
         activeTextView = textView
+        verticalScrollbar.attach(to: textView)
+        bringSubviewToFront(verticalScrollbar)
     }
 
     override func layoutSubviews() {
@@ -38,6 +57,223 @@ final class EditorHostView: UIView {
         if let activeTextView, activeTextView.frame != bounds {
             activeTextView.frame = bounds
         }
+        let barWidth: CGFloat = EditorVerticalScrollbar.trackWidth
+        let barFrame = CGRect(
+            x: max(0, bounds.width - barWidth),
+            y: 0,
+            width: barWidth,
+            height: bounds.height
+        )
+        if verticalScrollbar.frame != barFrame {
+            verticalScrollbar.frame = barFrame
+        }
+        bringSubviewToFront(verticalScrollbar)
+        verticalScrollbar.syncFromTextView()
+    }
+}
+
+/// Native-feeling, deterministic vertical scrollbar hosted as a sibling of
+/// `LineNumberTextView`. Mac Catalyst's internal `_UIScrollViewScrollIndicator`
+/// frequently drops thumb-drag tracking when `UITextView` uses
+/// `allowsNonContiguousLayout` on multi-megabyte documents; this view keeps
+/// 1:1 tracking from line 1 to EOF in a single drag with zero dropped grabs.
+final class EditorVerticalScrollbar: UIView {
+    static let trackWidth: CGFloat = 14
+    private weak var textView: LineNumberTextView?
+    private let trackLayer = CALayer()
+    private let thumbLayer = CALayer()
+    private var isHovered = false
+    private var isDragging = false
+    private var dragGrabOffsetY: CGFloat = 0
+    private var dragLockedMaxOffsetY: CGFloat = 0
+    private var isDarkAppearance = true
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isExclusiveTouch = true
+
+        trackLayer.opacity = 0
+        layer.addSublayer(trackLayer)
+        layer.addSublayer(thumbLayer)
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        addGestureRecognizer(hover)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func attach(to textView: LineNumberTextView) {
+        self.textView = textView
+        textView.showsVerticalScrollIndicator = false
+        textView.onViewportMetricsChanged = { [weak self] in
+            self?.syncFromTextView()
+        }
+        updatePalette(isDark: textView.traitCollection.userInterfaceStyle == .dark
+            || textView.editorPalette.background.isDarkColor)
+        syncFromTextView()
+    }
+
+    func updatePalette(isDark: Bool) {
+        isDarkAppearance = isDark
+        applyColors(animated: false)
+    }
+
+    private func applyColors(animated: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        let active = isHovered || isDragging
+        if isDarkAppearance {
+            trackLayer.backgroundColor = UIColor.white.withAlphaComponent(0.06).cgColor
+            let alpha: CGFloat = isDragging ? 0.68 : (isHovered ? 0.52 : 0.34)
+            thumbLayer.backgroundColor = UIColor.white.withAlphaComponent(alpha).cgColor
+        } else {
+            trackLayer.backgroundColor = UIColor.black.withAlphaComponent(0.05).cgColor
+            let alpha: CGFloat = isDragging ? 0.60 : (isHovered ? 0.45 : 0.28)
+            thumbLayer.backgroundColor = UIColor.black.withAlphaComponent(alpha).cgColor
+        }
+        trackLayer.opacity = active ? 1 : 0
+        CATransaction.commit()
+    }
+
+    func syncFromTextView() {
+        guard let textView, !isDragging else { return }
+        let viewHeight = bounds.height
+        guard viewHeight > 24 else {
+            thumbLayer.isHidden = true
+            return
+        }
+        let contentHeight = max(textView.contentSize.height, textView.estimatedStableContentHeight)
+        let inset = textView.adjustedContentInset
+        let minY = -inset.top
+        let maxY = max(minY, contentHeight - textView.bounds.height + inset.bottom)
+        let scrollable = maxY - minY
+        guard scrollable > 1 else {
+            thumbLayer.isHidden = true
+            trackLayer.opacity = 0
+            return
+        }
+        thumbLayer.isHidden = false
+        let fraction = min(1, max(0, (textView.contentOffset.y - minY) / scrollable))
+        layoutThumb(fraction: fraction, viewHeight: viewHeight, contentHeight: contentHeight)
+    }
+
+    private func layoutThumb(fraction: CGFloat, viewHeight: CGFloat, contentHeight: CGFloat) {
+        let paddingV: CGFloat = 3
+        let trackHeight = max(1, viewHeight - paddingV * 2)
+        let ratio = min(1, max(0.02, viewHeight / max(contentHeight, 1)))
+        let thumbHeight = min(trackHeight, max(36, trackHeight * ratio))
+        let travel = max(0, trackHeight - thumbHeight)
+        let thumbY = paddingV + travel * fraction
+        let thumbW: CGFloat = (isHovered || isDragging) ? 9 : 7
+        let thumbX = bounds.width - thumbW - 2.5
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trackLayer.frame = bounds
+        thumbLayer.frame = CGRect(x: thumbX, y: thumbY, width: thumbW, height: thumbHeight)
+        thumbLayer.cornerRadius = thumbW / 2
+        CATransaction.commit()
+    }
+
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        switch recognizer.state {
+        case .began, .changed:
+            if !isHovered {
+                isHovered = true
+                applyColors(animated: true)
+                syncFromTextView()
+            }
+        default:
+            if isHovered {
+                isHovered = false
+                applyColors(animated: true)
+                syncFromTextView()
+            }
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, let textView, !thumbLayer.isHidden else { return }
+        let y = touch.location(in: self).y
+        textView.clearAllViewportHolds()
+        textView.isUserDraggingScrollbar = true
+        let contentHeight = max(textView.contentSize.height, textView.estimatedStableContentHeight)
+        let inset = textView.adjustedContentInset
+        dragLockedMaxOffsetY = max(-inset.top, contentHeight - textView.bounds.height + inset.bottom)
+        isDragging = true
+        applyColors(animated: true)
+
+        let thumbFrame = thumbLayer.frame
+        let expandedThumb = thumbFrame.insetBy(dx: -4, dy: -6)
+        if expandedThumb.contains(CGPoint(x: thumbFrame.midX, y: y)) {
+            dragGrabOffsetY = y - thumbFrame.minY
+        } else {
+            // Jump straight to clicked spot and keep dragging seamlessly.
+            dragGrabOffsetY = thumbFrame.height / 2
+            applyDrag(atY: y)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard isDragging, let touch = touches.first else { return }
+        applyDrag(atY: touch.location(in: self).y)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finishDrag()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finishDrag()
+    }
+
+    private func applyDrag(atY y: CGFloat) {
+        guard let textView else { return }
+        let viewHeight = bounds.height
+        let paddingV: CGFloat = 3
+        let trackHeight = max(1, viewHeight - paddingV * 2)
+        let thumbHeight = max(36, thumbLayer.frame.height)
+        let travel = max(1, trackHeight - thumbHeight)
+        let top = min(max(y - dragGrabOffsetY, paddingV), paddingV + travel)
+        let fraction = min(1, max(0, (top - paddingV) / travel))
+
+        let inset = textView.adjustedContentInset
+        let minY = -inset.top
+        let contentHeight = max(textView.contentSize.height, textView.estimatedStableContentHeight)
+        let maxY = max(dragLockedMaxOffsetY, max(minY, contentHeight - textView.bounds.height + inset.bottom))
+        let targetY = minY + (maxY - minY) * fraction
+
+        if textView.contentSize.height < contentHeight {
+            textView.contentSize = CGSize(width: textView.contentSize.width, height: contentHeight)
+        }
+        layoutThumb(fraction: fraction, viewHeight: viewHeight, contentHeight: contentHeight)
+        textView.setContentOffset(CGPoint(x: textView.contentOffset.x, y: targetY), animated: false)
+    }
+
+    private func finishDrag() {
+        guard isDragging else { return }
+        isDragging = false
+        if let textView {
+            textView.isUserDraggingScrollbar = false
+            textView.refreshVisibleOverlays()
+            textView.contentOffsetDidChange?(textView.contentOffset)
+        }
+        applyColors(animated: true)
+        syncFromTextView()
+    }
+}
+
+private extension UIColor {
+    var isDarkColor: Bool {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return (0.299 * r + 0.587 * g + 0.114 * b) < 0.5
+        }
+        return true
     }
 }
 
@@ -282,12 +518,15 @@ struct CodeEditorView: UIViewRepresentable {
 
         let hasVirtualSelection = textView.virtualSelectionRange == selection
         if textView.selectedRange != selection, !hasVirtualSelection, textView.markedTextRange == nil,
-           !context.coordinator.hasPendingSelectionPublish {
+           !context.coordinator.hasPendingSelectionPublish,
+           !context.coordinator.isApplyingSearchSelection {
             let targetSelection = clamped(selection, forLength: textView.textStorage.length)
             textView.selectedRange = targetSelection
-            DispatchQueue.main.async { [weak textView] in
-                guard let textView, textView.selectedRange == targetSelection else { return }
-                textView.scrollRangeToVisible(targetSelection)
+            if targetSelection != context.coordinator.currentSearchHighlightRange {
+                DispatchQueue.main.async { [weak textView] in
+                    guard let textView, textView.selectedRange == targetSelection else { return }
+                    textView.scrollRangeToVisible(targetSelection)
+                }
             }
         }
 
@@ -310,6 +549,7 @@ struct CodeEditorView: UIViewRepresentable {
             customForegroundHex: preferences.customForegroundHex
         )
         textView.editorPalette = palette
+        (textView.superview as? EditorHostView)?.verticalScrollbar.updatePalette(isDark: palette.background.isDarkColor)
         if textView.backgroundColor != palette.background {
             textView.backgroundColor = palette.background
         }
@@ -351,9 +591,9 @@ struct CodeEditorView: UIViewRepresentable {
         }
         let targetInset = UIEdgeInsets(
             top: 12,
-            left: preferences.showLineNumbers ? textView.gutterWidth + 8 : 10,
+            left: preferences.showLineNumbers ? textView.gutterWidth + 10 : 10,
             bottom: 24,
-            right: 12
+            right: 18
         )
         if textView.textContainerInset != targetInset {
             textView.textContainerInset = targetInset
@@ -386,6 +626,7 @@ struct CodeEditorView: UIViewRepresentable {
             textView.alwaysBounceHorizontal = true
             textView.showsHorizontalScrollIndicator = true
         }
+        textView.keepsUnboundedContainerWidth = !wordWrap
     }
 
     private static func foldStyle(
@@ -447,6 +688,7 @@ struct CodeEditorView: UIViewRepresentable {
         private var configuredShowLineNumbers: Bool?
         private var configuredShowWhitespace: Bool?
         private var configuredWordWrap: Bool?
+        private var configuredEffectiveWordWrap: Bool?
         private var configuredLineSpacing: Double?
         private var configuredTextAlignment: EditorTextAlignment?
         private var configuredCustomBackground: String?
@@ -462,7 +704,7 @@ struct CodeEditorView: UIViewRepresentable {
         private var searchHighlightRanges: [NSRange] = []
         private var appliedSearchHighlightRanges: [NSRange] = []
         private var lastSearchHighlightedRange: NSRange?
-        private var currentSearchHighlightRange: NSRange?
+        private(set) var currentSearchHighlightRange: NSRange?
         private var appliedSmartHighlightRanges: [NSRange] = []
         private var smartHighlightTerm: String?
         private var smartHighlightWordOnly = false
@@ -474,7 +716,7 @@ struct CodeEditorView: UIViewRepresentable {
         private var searchReplacementObserver: NSObjectProtocol?
         private var externalReloadObserver: NSObjectProtocol?
         private var tailReloadObserver: NSObjectProtocol?
-        private var isApplyingSearchSelection = false
+        private(set) var isApplyingSearchSelection = false
         private var forceSearchReveal = false
         private var textEditGeneration: UInt = 0
         private var jsonFormatTask: Task<Void, Never>?
@@ -490,6 +732,12 @@ struct CodeEditorView: UIViewRepresentable {
             self.parent = parent
         }
 
+        private func effectiveWordWrap(for textView: UITextView) -> Bool {
+            let len = textView.textStorage.length > 0 ? textView.textStorage.length : parent.text.utf16.count
+            let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: len)
+            return parent.preferences.wordWrap && !LargeFilePolicy.disablesWordWrap(tier)
+        }
+
         func configurationNeedsUpdate(for textView: UITextView) -> Bool {
             configuredAppearance != parent.preferences.appearance
                 || configuredFontName != parent.preferences.fontName
@@ -497,6 +745,7 @@ struct CodeEditorView: UIViewRepresentable {
                 || configuredShowLineNumbers != parent.preferences.showLineNumbers
                 || configuredShowWhitespace != parent.preferences.showWhitespace
                 || configuredWordWrap != parent.preferences.wordWrap
+                || configuredEffectiveWordWrap != effectiveWordWrap(for: textView)
                 || configuredLineSpacing != parent.preferences.lineSpacing
                 || configuredTextAlignment != parent.preferences.textAlignment
                 || configuredCustomBackground != parent.preferences.customBackgroundHex
@@ -512,6 +761,7 @@ struct CodeEditorView: UIViewRepresentable {
             configuredShowLineNumbers = parent.preferences.showLineNumbers
             configuredShowWhitespace = parent.preferences.showWhitespace
             configuredWordWrap = parent.preferences.wordWrap
+            configuredEffectiveWordWrap = effectiveWordWrap(for: textView)
             configuredLineSpacing = parent.preferences.lineSpacing
             configuredTextAlignment = parent.preferences.textAlignment
             configuredCustomBackground = parent.preferences.customBackgroundHex
@@ -567,6 +817,8 @@ struct CodeEditorView: UIViewRepresentable {
             removeObservers()
             guard let editor = textView as? LineNumberTextView else { return }
             let offsetBeforePark = editor.contentOffset
+            editor.clearAllViewportHolds()
+            editor.setSearchHighlights([], current: nil)
             detachGestures(from: editor)
             editor.delegate = nil
             editor.onVirtualSelectionChanged = nil
@@ -582,6 +834,8 @@ struct CodeEditorView: UIViewRepresentable {
                         let safe = NSIntersectionRange(previous, fullRange)
                         if safe.length > 0 {
                             storage.removeAttribute(.backgroundColor, range: safe)
+                            storage.removeAttribute(.underlineStyle, range: safe)
+                            storage.removeAttribute(.underlineColor, range: safe)
                         }
                     }
                     for previous in appliedSmartHighlightRanges {
@@ -747,10 +1001,10 @@ struct CodeEditorView: UIViewRepresentable {
                 self.isApplyingSearchSelection = true
                 self.forceSearchReveal = true
                 DispatchQueue.main.async {
-                    textView.selectedRange = safe
                     if let editor = textView as? LineNumberTextView {
-                        editor.revealRangeIgnoringViewportHold(safe)
+                        editor.revealRangeCentered(safe, selectingRange: true)
                     } else {
+                        textView.selectedRange = safe
                         textView.scrollRangeToVisible(safe)
                     }
                     self.forceSearchReveal = false
@@ -860,11 +1114,61 @@ struct CodeEditorView: UIViewRepresentable {
             columnDrag.delaysTouchesBegan = false
             columnDrag.delegate = self
             textView.addGestureRecognizer(columnDrag)
-            textView.panGestureRecognizer.require(toFail: columnDrag)
             columnDragGesture = columnDrag
         }
 
+        private func isPointInScrollIndicator(_ point: CGPoint, in textView: UITextView) -> Bool {
+            let localX = point.x - textView.contentOffset.x
+            let localY = point.y - textView.contentOffset.y
+            let inVertical = textView.bounds.width > 44 && localX >= textView.bounds.width - 22
+            let inHorizontal = textView.showsHorizontalScrollIndicator
+                && textView.bounds.height > 44
+                && localY >= textView.bounds.height - 22
+            return inVertical || inHorizontal
+        }
+
+        private func isScrollIndicatorGesture(_ recognizer: UIGestureRecognizer, in textView: UITextView) -> Bool {
+            if let view = recognizer.view, view !== textView {
+                let viewType = String(describing: type(of: view))
+                if viewType.contains("ScrollIndicator") || viewType.contains("Scroller") { return true }
+            }
+            let recType = String(describing: type(of: recognizer))
+            return recType.contains("ScrollIndicator") || recType.contains("Knob") || recType.contains("Scroller")
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let textView else { return true }
+            if gestureRecognizer === columnDragGesture || gestureRecognizer === wheelZoomGesture {
+                // Never intercept clicks/drags on the native scrollbar track/thumb.
+                if isPointInScrollIndicator(touch.location(in: textView), in: textView) {
+                    return false
+                }
+                if let view = touch.view, view !== textView {
+                    let viewType = String(describing: type(of: view))
+                    if viewType.contains("ScrollIndicator") || viewType.contains("Scroller") {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+            if gestureRecognizer === columnDragGesture, event.type == .touches {
+                return parent.preferences.columnMode || event.modifierFlags.contains(.alternate)
+            }
+            if gestureRecognizer === wheelZoomGesture, event.type == .scroll {
+                return event.modifierFlags.contains(.control)
+            }
+            return true
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if let textView,
+               (gestureRecognizer === columnDragGesture || gestureRecognizer === wheelZoomGesture),
+               isPointInScrollIndicator(gestureRecognizer.location(in: textView), in: textView) {
+                return false
+            }
             if gestureRecognizer === wheelZoomGesture {
                 return gestureRecognizer.modifierFlags.contains(.control)
             }
@@ -885,7 +1189,12 @@ struct CodeEditorView: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            gestureRecognizer === columnDragGesture
+            guard gestureRecognizer === columnDragGesture,
+                  let textView,
+                  parent.preferences.columnMode || gestureRecognizer.modifierFlags.contains(.alternate),
+                  !isScrollIndicatorGesture(otherGestureRecognizer, in: textView)
+            else { return false }
+            return otherGestureRecognizer.view === textView
         }
 
         @objc private func handleWheelZoom(_ recognizer: UIPanGestureRecognizer) {
@@ -2434,59 +2743,41 @@ struct CodeEditorView: UIViewRepresentable {
             lastCustomForeground = parent.preferences.customForegroundHex
         }
 
-        private func scheduleViewportHighlights(for editor: LineNumberTextView) {
-            let visible = editor.visibleHighlightCharacterRange(bufferScreens: 0.25)
-            guard visible.length > 0 else { return }
-            let needsSyntax: Bool
-            if let covered = lastHighlightedRange,
-               covered.location <= visible.location,
-               NSMaxRange(covered) >= NSMaxRange(visible) {
-                needsSyntax = false
-            } else {
-                needsSyntax = true
-            }
-            let needsSearch: Bool
-            if !searchHighlightRanges.isEmpty || currentSearchHighlightRange != nil {
-                if let covered = lastSearchHighlightedRange,
-                   covered.location <= visible.location,
-                   NSMaxRange(covered) >= NSMaxRange(visible) {
-                    needsSearch = false
-                } else {
-                    needsSearch = true
-                }
-            } else {
-                needsSearch = false
-            }
-            let needsSmart: Bool
-            if smartHighlightTerm != nil, searchHighlightRanges.isEmpty, currentSearchHighlightRange == nil {
-                if let covered = lastSmartHighlightedRange,
-                   covered.location <= visible.location,
-                   NSMaxRange(covered) >= NSMaxRange(visible) {
-                    needsSmart = false
-                } else {
-                    needsSmart = true
-                }
-            } else {
-                needsSmart = false
-            }
-            guard needsSyntax || needsSearch || needsSmart else { return }
+        private func needsViewportSyntaxLayer(for totalLength: Int) -> Bool {
+            guard parent.language != .plainText, totalLength > 0 else { return false }
+            let tier = LargeFilePolicy.tier(byteCount: 0, utf16Length: totalLength)
+            return !LargeFilePolicy.disablesSyntaxHighlight(tier, language: parent.language)
+        }
 
-            // Defer outside UIScrollView.setContentOffset / contentOffset.didSet
-            // so NSTextStorage attribute edits never re-enter scroll updates or
-            // stall 120Hz trackpad/scrollbar drags.
+        private func scheduleViewportHighlights(for editor: LineNumberTextView) {
+            guard !editor.isUserDraggingScrollbar else {
+                viewportHighlightWorkItem?.cancel()
+                viewportHighlightWorkItem = nil
+                return
+            }
+            let totalLength = editor.textStorage.length
+            let hasSyntax = needsViewportSyntaxLayer(for: totalLength)
+            let hasSearch = !searchHighlightRanges.isEmpty || currentSearchHighlightRange != nil
+            let hasSmart = smartHighlightTerm != nil && !hasSearch
+            guard hasSyntax || hasSmart else { return }
+
+            // Debounce without querying TextKit layout on every scroll frame so
+            // 120Hz trackpad/scrollbar drags stay completely unblocked.
             viewportHighlightWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self, weak editor] in
                 guard let self, let editor, self.textView === editor else { return }
                 self.viewportHighlightWorkItem = nil
-                self.highlightViewportIfNeeded(editor)
+                if self.needsViewportSyntaxLayer(for: editor.textStorage.length) {
+                    self.highlightViewportIfNeeded(editor)
+                }
                 if !self.searchHighlightRanges.isEmpty || self.currentSearchHighlightRange != nil {
-                    self.applySearchHighlightsIfNeeded(editor)
+                    // Underlay redraws itself on viewport change; nothing to do.
                 } else if self.smartHighlightTerm != nil {
                     self.applySmartHighlightsIfNeeded(editor)
                 }
             }
             viewportHighlightWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
         }
 
         private func withPreservedHighlightViewport(
@@ -2497,19 +2788,14 @@ struct CodeEditorView: UIViewRepresentable {
                 body()
                 return
             }
-            viewportHighlightHoldGeneration &+= 1
-            let token = viewportHighlightHoldGeneration
+            // Hold synchronously only across `body()` so TextKit attribute edits
+            // never shift the offset, while NEVER lingering across a run-loop
+            // tick where it would fight an active user scrollbar drag.
             let savedOffset = editor.contentOffset
             editor.beginPreservingViewport(.highlight)
             body()
             editor.restoreExactContentOffset(savedOffset)
-            DispatchQueue.main.async { [weak self, weak editor] in
-                guard let self, let editor else { return }
-                editor.restoreExactContentOffset(savedOffset)
-                if self.viewportHighlightHoldGeneration == token {
-                    editor.endPreservingViewport(.highlight)
-                }
-            }
+            editor.endPreservingViewport(.highlight)
         }
 
         private func highlightViewportIfNeeded(_ editor: LineNumberTextView) {
@@ -2595,11 +2881,40 @@ struct CodeEditorView: UIViewRepresentable {
 
             // Fast path: nothing painted previously and no active search highlights.
             if appliedSearchHighlightRanges.isEmpty && searchHighlightRanges.isEmpty && currentSearchHighlightRange == nil {
+                (textView as? LineNumberTextView)?.setSearchHighlights([], current: nil)
                 lastSearchHighlightedRange = nil
                 return
             }
 
             let editor = textView as? LineNumberTextView
+            // Paint-only path: search matches are drawn by a lightweight
+            // underlay view beneath the text canvas. Mutating NSTextStorage
+            // attributes forced TextKit to invalidate, re-rasterize every text
+            // tile and recompute background rect arrays on each click/scroll.
+            if let editor {
+                if !appliedSearchHighlightRanges.isEmpty {
+                    withPreservedHighlightViewport(editor) {
+                        storage.beginEditing()
+                        for previous in appliedSearchHighlightRanges {
+                            let safe = NSIntersectionRange(previous, fullRange)
+                            if safe.length > 0 {
+                                storage.removeAttribute(.backgroundColor, range: safe)
+                                storage.removeAttribute(.underlineStyle, range: safe)
+                                storage.removeAttribute(.underlineColor, range: safe)
+                            }
+                        }
+                        storage.endEditing()
+                    }
+                    appliedSearchHighlightRanges.removeAll(keepingCapacity: true)
+                }
+                editor.setSearchHighlights(
+                    searchHighlightRanges,
+                    current: currentSearchHighlightRange.map { NSIntersectionRange($0, fullRange) }
+                )
+                lastSearchHighlightedRange = nil
+                return
+            }
+            let visibleRange = fullRange
             withPreservedHighlightViewport(editor) {
                 storage.beginEditing()
 
@@ -2609,21 +2924,17 @@ struct CodeEditorView: UIViewRepresentable {
                     let safe = NSIntersectionRange(previous, fullRange)
                     if safe.length > 0 {
                         storage.removeAttribute(.backgroundColor, range: safe)
+                        storage.removeAttribute(.underlineStyle, range: safe)
+                        storage.removeAttribute(.underlineColor, range: safe)
                     }
                 }
                 appliedSearchHighlightRanges.removeAll(keepingCapacity: true)
 
                 if totalLength > 0 {
-                    let marker = UIColor.systemYellow.withAlphaComponent(0.34)
-                    let currentMarker = UIColor.systemOrange.withAlphaComponent(0.55)
+                    let marker = UIColor.systemYellow.withAlphaComponent(0.30)
+                    let currentMarker = UIColor.systemOrange.withAlphaComponent(0.76)
 
                     // Only paint matches that intersect the visible viewport band.
-                    let visibleRange: NSRange
-                    if let editor {
-                        visibleRange = editor.visibleHighlightCharacterRange(bufferScreens: 1.0)
-                    } else {
-                        visibleRange = fullRange
-                    }
                     let visibleEnd = NSMaxRange(visibleRange)
                     lastSearchHighlightedRange = (!searchHighlightRanges.isEmpty || currentSearchHighlightRange != nil)
                         ? visibleRange
@@ -2657,7 +2968,11 @@ struct CodeEditorView: UIViewRepresentable {
                     if let current = currentSearchHighlightRange {
                         let safe = NSIntersectionRange(current, fullRange)
                         if safe.length > 0 {
-                            storage.addAttribute(.backgroundColor, value: currentMarker, range: safe)
+                            storage.addAttributes([
+                                .backgroundColor: currentMarker,
+                                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                .underlineColor: UIColor.systemOrange
+                            ], range: safe)
                             appliedSearchHighlightRanges.append(safe)
                         }
                     }
@@ -3145,6 +3460,166 @@ final class LineNumberTextView: UITextView {
     /// whitespace glyphs) live in their own lightweight viewport-sized overlay
     /// view so scrolling NEVER triggers `UITextView.setNeedsDisplay()`.
     private var overlayView: EditorOverlayView?
+    /// Search matches are painted beneath the text canvas so the text tiles
+    /// are never re-rasterized when the current match or viewport changes.
+    private var searchUnderlayView: SearchHighlightUnderlayView?
+    private var searchUnderlayRanges: [NSRange] = []
+    private var searchUnderlayCurrent: NSRange?
+
+    func setSearchHighlights(_ ranges: [NSRange], current: NSRange?) {
+        let changed = searchUnderlayCurrent != current
+            || searchUnderlayRanges.count != ranges.count
+            || searchUnderlayRanges.first != ranges.first
+            || searchUnderlayRanges.last != ranges.last
+        searchUnderlayRanges = ranges
+        searchUnderlayCurrent = (current?.length ?? 0) > 0 ? current : nil
+        guard changed || searchUnderlayView?.isHidden == true else { return }
+        updateSearchUnderlay(force: true)
+    }
+
+    private func updateSearchUnderlay(force: Bool = false) {
+        guard window != nil else { return }
+        guard !searchUnderlayRanges.isEmpty || searchUnderlayCurrent != nil else {
+            searchUnderlayView?.isHidden = true
+            return
+        }
+        let underlay: SearchHighlightUnderlayView
+        if let existing = searchUnderlayView {
+            underlay = existing
+        } else {
+            underlay = SearchHighlightUnderlayView()
+            underlay.owner = self
+            insertSubview(underlay, at: 0)
+            searchUnderlayView = underlay
+        }
+        if underlay.isHidden {
+            underlay.isHidden = false
+        }
+        if let index = subviews.firstIndex(of: underlay), index != 0 {
+            insertSubview(underlay, at: 0)
+        }
+        // A 3-screen band: scrolling inside it needs no redraw at all.
+        let visibleHeight = max(bounds.height, 1)
+        let band = underlay.frame
+        let covers = band.minX == bounds.minX
+            && band.width == bounds.width
+            && band.minY <= bounds.minY
+            && band.maxY >= bounds.maxY
+            && band.height == visibleHeight * 3
+        if covers && !force { return }
+        if !covers {
+            underlay.frame = CGRect(
+                x: bounds.minX,
+                y: bounds.minY - visibleHeight,
+                width: bounds.width,
+                height: visibleHeight * 3
+            )
+        }
+        underlay.setNeedsDisplay()
+    }
+
+    /// Draws search matches intersecting `band` (content coordinates).
+    fileprivate func drawSearchUnderlay(in band: CGRect) {
+        guard textStorage.length > 0, layoutManager.numberOfGlyphs > 0 else { return }
+        let inset = textContainerInset
+        let containerRect = CGRect(
+            x: max(0, band.minX - inset.left),
+            y: max(0, band.minY - inset.top),
+            width: band.width,
+            height: band.height
+        )
+        let glyphs = isUserDraggingScrollbar
+            ? layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: containerRect, in: textContainer)
+            : layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        guard glyphs.length > 0 else { return }
+        let chars = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let start = chars.location
+        let end = NSMaxRange(chars)
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let marker = UIColor.systemYellow.withAlphaComponent(dark ? 0.32 : 0.42)
+        let currentFill = UIColor.systemOrange.withAlphaComponent(dark ? 0.70 : 0.62)
+
+        func paint(_ rect: CGRect, color: UIColor, underline: Bool) {
+            let r = rect.offsetBy(dx: inset.left, dy: inset.top)
+            guard r.intersects(band) else { return }
+            UIBezierPath(roundedRect: r.insetBy(dx: -0.5, dy: 0.5), cornerRadius: 2).fill()
+            if underline {
+                UIColor.systemOrange.setFill()
+                UIRectFill(CGRect(x: r.minX, y: r.maxY - 1.5, width: r.width, height: 1.5))
+                color.setFill()
+            }
+        }
+
+        func fill(_ range: NSRange, color: UIColor, underline: Bool) {
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { return }
+            color.setFill()
+            // `enumerateEnclosingRects` resolves insertion points per character
+            // and dominated jump redraws; single-fragment matches (nearly all
+            // of them) only need the fragment rect plus two glyph locations.
+            var fragmentGlyphs = NSRange(location: 0, length: 0)
+            let fragment = layoutManager.lineFragmentRect(
+                forGlyphAt: glyphRange.location,
+                effectiveRange: &fragmentGlyphs,
+                withoutAdditionalLayout: true
+            )
+            let matchEnd = NSMaxRange(glyphRange)
+            if !fragment.isEmpty, fragmentGlyphs.length > 0, matchEnd <= NSMaxRange(fragmentGlyphs) {
+                let startX = layoutManager.location(forGlyphAt: glyphRange.location).x
+                let endX: CGFloat
+                if matchEnd < NSMaxRange(fragmentGlyphs) {
+                    endX = layoutManager.location(forGlyphAt: matchEnd).x
+                } else {
+                    let used = layoutManager.lineFragmentUsedRect(
+                        forGlyphAt: glyphRange.location,
+                        effectiveRange: nil,
+                        withoutAdditionalLayout: true
+                    )
+                    endX = used.maxX - fragment.minX
+                }
+                if endX > startX {
+                    paint(
+                        CGRect(x: fragment.minX + startX, y: fragment.minY, width: endX - startX, height: fragment.height),
+                        color: color,
+                        underline: underline
+                    )
+                    return
+                }
+            }
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphRange,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: textContainer
+            ) { rect, _ in
+                paint(rect, color: color, underline: underline)
+            }
+        }
+
+        if !searchUnderlayRanges.isEmpty {
+            var low = 0
+            var high = searchUnderlayRanges.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if NSMaxRange(searchUnderlayRanges[mid]) < start { low = mid + 1 } else { high = mid }
+            }
+            var idx = low
+            var drawn = 0
+            while idx < searchUnderlayRanges.count, drawn < 2_000 {
+                let range = searchUnderlayRanges[idx]
+                if range.location > end { break }
+                if range != searchUnderlayCurrent, range.length > 0, NSMaxRange(range) <= textStorage.length {
+                    fill(range, color: marker, underline: false)
+                    drawn += 1
+                }
+                idx += 1
+            }
+        }
+        if let current = searchUnderlayCurrent,
+           NSMaxRange(current) <= textStorage.length,
+           NSMaxRange(current) >= start, current.location <= end {
+            fill(current, color: currentFill, underline: true)
+        }
+    }
     /// The gutter is not repainted while scrolling, so any change in where
     /// lines sit (edits, highlighting, wrapping, lazily laid-out text) must
     /// repaint it.
@@ -3155,7 +3630,11 @@ final class LineNumberTextView: UITextView {
         guard !isDrawingGutter else { return }
         gutterView?.setNeedsDisplay()
         if hasScrollingOverlays { overlayView?.setNeedsDisplay() }
+        if let searchUnderlayView, !searchUnderlayView.isHidden, !isDrawingSearchUnderlay {
+            searchUnderlayView.setNeedsDisplay()
+        }
     }
+    fileprivate var isDrawingSearchUnderlay = false
     /// Paint-only overlays drawn by `overlayView` in content coordinates.
     fileprivate var hasScrollingOverlays: Bool {
         virtualSelectionRange != nil || hasColumnSelection || !multiSelections.isEmpty || showWhitespace
@@ -3187,38 +3666,27 @@ final class LineNumberTextView: UITextView {
         let visibleTop = max(0, contentOffset.y - textContainerInset.top - extra)
         let visibleHeight = viewHeight + extra * 2
 
-        if !textContainer.widthTracksTextView {
-            rebuildLineNumberCacheIfNeeded()
-            let lineHeight = uniformLineHeight()
-            let startLine = max(0, Int(floor(visibleTop / lineHeight)))
-            let endLine = min(
-                max(0, cachedLineStarts.count - 1),
-                Int(ceil((visibleTop + visibleHeight) / lineHeight)) + 1
-            )
-            let startOffset = cachedLineStarts.indices.contains(startLine) ? cachedLineStarts[startLine] : 0
-            let endOffset = (endLine + 1 < cachedLineStarts.count) ? cachedLineStarts[endLine + 1] : totalLength
-            let span = max(0, endOffset - startOffset)
-            let cap = SyntaxHighlighter.maxViewportHighlightUTF16Length
-            if span <= cap {
-                return NSRange(location: startOffset, length: span)
-            }
-            return NSRange(location: startOffset, length: min(cap, totalLength - startOffset))
-        }
-
+        let queryWidth = textContainer.widthTracksTextView
+            ? max(textContainer.size.width, bounds.width, 1)
+            : max(bounds.width, 1)
         let containerRect = CGRect(
             x: 0,
             y: visibleTop,
-            width: max(textContainer.size.width, bounds.width, 1),
+            width: queryWidth,
             height: visibleHeight
         )
         let glyphRange = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: containerRect, in: textContainer)
         let resolvedGlyphs = glyphRange.length > 0
             ? glyphRange
             : layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
-        guard resolvedGlyphs.length > 0 else {
+        let glyphCount = layoutManager.numberOfGlyphs
+        let safeGlyphs = glyphCount > 0
+            ? NSIntersectionRange(resolvedGlyphs, NSRange(location: 0, length: glyphCount))
+            : NSRange(location: 0, length: 0)
+        guard safeGlyphs.length > 0 else {
             return NSRange(location: 0, length: min(totalLength, SyntaxHighlighter.maxViewportHighlightUTF16Length))
         }
-        let chars = layoutManager.characterRange(forGlyphRange: resolvedGlyphs, actualGlyphRange: nil)
+        let chars = layoutManager.characterRange(forGlyphRange: safeGlyphs, actualGlyphRange: nil)
         let nsText = textStorage.string as NSString
         let lineStart = nsText.lineRange(for: NSRange(location: min(chars.location, totalLength), length: 0)).location
         let rawEnd = min(NSMaxRange(chars), totalLength)
@@ -3234,12 +3702,14 @@ final class LineNumberTextView: UITextView {
         updateOverlayView()
         overlayView?.setNeedsDisplay()
         gutterView?.setNeedsDisplay()
+        updateSearchUnderlay(force: true)
     }
 
     override func setNeedsDisplay() {
         gutterView?.setNeedsDisplay()
         updateOverlayView()
         overlayView?.setNeedsDisplay()
+        searchUnderlayView?.setNeedsDisplay()
     }
 
     /// Repaint for a viewport move: update gutter band & lightweight overlay
@@ -3247,10 +3717,42 @@ final class LineNumberTextView: UITextView {
     private func setNeedsDisplayForViewportChange() {
         updateGutterView()
         updateOverlayView()
+        updateSearchUnderlay()
     }
 
     override var textContainerInset: UIEdgeInsets {
-        didSet { if oldValue != textContainerInset { setNeedsDisplay() } }
+        didSet {
+            if oldValue != textContainerInset {
+                restoreUnboundedContainerWidthIfNeeded()
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    /// Set while word wrap is off. UITextView resizes its text container to
+    /// the view width on every frame change even when `widthTracksTextView`
+    /// is false, which silently re-wraps "unwrapped" documents.
+    var keepsUnboundedContainerWidth = false {
+        didSet { restoreUnboundedContainerWidthIfNeeded() }
+    }
+
+    private func restoreUnboundedContainerWidthIfNeeded() {
+        guard keepsUnboundedContainerWidth,
+              textContainer.size.width != CGFloat.greatestFiniteMagnitude
+        else { return }
+        textContainer.size = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    }
+
+    override var frame: CGRect {
+        didSet {
+            if frame.size != oldValue.size { restoreUnboundedContainerWidthIfNeeded() }
+        }
+    }
+
+    override var bounds: CGRect {
+        didSet {
+            if bounds.size != oldValue.size { restoreUnboundedContainerWidthIfNeeded() }
+        }
     }
 
     override func didMoveToWindow() {
@@ -3306,6 +3808,10 @@ final class LineNumberTextView: UITextView {
         }
         gutter.isHidden = false
         let width = gutterWidth
+        let minimumInsetLeft = width + 10
+        if textContainerInset.left < width + 8 {
+            textContainerInset.left = minimumInsetLeft
+        }
         let visibleHeight = max(bounds.height, 1)
         let band = gutter.frame
         let covers = band.width == width
@@ -3455,6 +3961,26 @@ final class LineNumberTextView: UITextView {
         }
     }
 
+    func clearAllViewportHolds() {
+        viewportHolds.removeAll()
+        preservesViewport = false
+        prefersExactPreservedOffset = false
+        postRestoreGuardUntil = nil
+        clickCorrectionArmed = false
+    }
+
+    var isUserDraggingScrollbar = false
+    var onViewportMetricsChanged: (() -> Void)?
+
+    var estimatedStableContentHeight: CGFloat {
+        if !textContainer.widthTracksTextView, !jsonFoldingEnabled {
+            rebuildLineNumberCacheIfNeeded()
+            return textContainerInset.top + textContainerInset.bottom
+                + CGFloat(max(cachedLineStarts.count, 1)) * uniformLineHeight()
+        }
+        return contentSize.height
+    }
+
     /// Puts the saved line back on screen. Used after tab switches and after
     /// TextKit replaces an estimated content size.
     func restoreViewport(anchorLocation: Int, anchorPixelDelta: CGFloat, fallback: CGPoint) {
@@ -3503,16 +4029,6 @@ final class LineNumberTextView: UITextView {
     }
 
     private func applyPreservedContentOffset(_ offset: CGPoint) {
-        if textContainer.widthTracksTextView, offset.y > contentOffset.y + bounds.height {
-            // UITextView records a restorable position on every offset change;
-            // doing so fills non-contiguous layout holes, resizes the content
-            // and resets the offset to the top. Lay out up to the target first.
-            layoutManager.ensureLayout(
-                forBoundingRect: CGRect(x: 0, y: 0, width: textContainer.size.width, height: offset.y + bounds.height * 2),
-                in: textContainer
-            )
-            layoutIfNeeded()
-        }
         let inset = adjustedContentInset
         let minimumX = -inset.left
         let minimumY = -inset.top
@@ -3536,41 +4052,19 @@ final class LineNumberTextView: UITextView {
     }
 
     private func captureViewportAnchor(allowLayoutQuery: Bool = true) {
-        guard !textContainer.widthTracksTextView else {
-            // Wrapped lines are not a fixed height. Skip expensive
-            // `ensureLayout` calls on every 120Hz scroll frame; query layout
-            // only at discrete boundaries (hold, click, tab switch).
-            if allowLayoutQuery {
-                viewportAnchorLocation = firstVisibleCharacterLocationByLayout()
-            }
-            viewportAnchorPixelDelta = 0
-            preservedContentOffset = contentOffset
-            return
+        // Unwrapped documents can still have variable visual line heights
+        // (CJK fallback glyphs, CoreText soft breaks on ultra-long lines),
+        // so always anchor by exact contentOffset and query layout only at
+        // discrete boundaries (hold, click, tab switch).
+        if allowLayoutQuery {
+            viewportAnchorLocation = firstVisibleCharacterLocationByLayout()
         }
-        rebuildLineNumberCacheIfNeeded()
-        let captured = ViewportAnchorMath.capture(
-            contentOffsetY: contentOffset.y,
-            insetTop: textContainerInset.top,
-            lineHeight: uniformLineHeight(),
-            lineCount: max(cachedLineStarts.count, 1)
-        )
-        viewportAnchorLine = captured.line
-        viewportAnchorPixelDelta = CGFloat(captured.pixelDelta)
-        viewportAnchorLocation = cachedLineStarts.indices.contains(captured.line) ? cachedLineStarts[captured.line] : 0
+        viewportAnchorPixelDelta = 0
         preservedContentOffset = contentOffset
     }
 
     private func offsetForViewportAnchor() -> CGPoint {
-        if prefersExactPreservedOffset || textContainer.widthTracksTextView {
-            return preservedContentOffset
-        }
-        let y = ViewportAnchorMath.contentOffsetY(
-            line: viewportAnchorLine,
-            pixelDelta: viewportAnchorPixelDelta,
-            insetTop: textContainerInset.top,
-            lineHeight: uniformLineHeight()
-        )
-        return CGPoint(x: preservedContentOffset.x, y: y)
+        preservedContentOffset
     }
 
     private func uniformLineHeight() -> CGFloat {
@@ -3688,6 +4182,7 @@ final class LineNumberTextView: UITextView {
             lastKnownContentOffset = contentOffset
             updateFoldGutterTapView()
             setNeedsDisplayForViewportChange()
+            onViewportMetricsChanged?()
             if oldValue != contentOffset, !preservesViewport {
                 contentOffsetDidChange?(contentOffset)
             }
@@ -3697,6 +4192,8 @@ final class LineNumberTextView: UITextView {
     override var contentSize: CGSize {
         didSet {
             guard !isApplyingPreservedOffset, oldValue != contentSize else { return }
+            onViewportMetricsChanged?()
+            if isUserDraggingScrollbar { return }
             let shouldHold = preservesViewport || (clickCorrectionArmed && !clickIsDrag)
             guard shouldHold else { return }
             let target = offsetForViewportAnchor()
@@ -3729,12 +4226,103 @@ final class LineNumberTextView: UITextView {
     /// Find next/previous must be able to scroll even while a restore hold is
     /// still draining.
     func revealRangeIgnoringViewportHold(_ range: NSRange) {
+        revealRangeCentered(range, selectingRange: false)
+    }
+
+    /// Reliably reveals and centers `range` vertically (and horizontally when
+    /// unwrapped), clearing any competing viewport holds first so jumps into
+    /// multi-megabyte documents with long lines always land on the exact match.
+    func revealRangeCentered(_ range: NSRange, selectingRange: Bool) {
+        viewportHolds.removeAll()
+        preservesViewport = false
+        prefersExactPreservedOffset = false
+        postRestoreGuardUntil = nil
+        clickCorrectionArmed = false
+
         allowScrollReveal = true
         defer { allowScrollReveal = false }
-        layoutManager.ensureLayout(
-            forCharacterRange: NSRange(location: max(0, range.location - 1), length: max(1, range.length + 2))
+
+        let totalLength = textStorage.length
+        let safe = NSIntersectionRange(range, NSRange(location: 0, length: totalLength))
+        if selectingRange {
+            selectedRange = safe
+        }
+        guard totalLength > 0, bounds.height > 0 else { return }
+
+        if !textContainer.widthTracksTextView, !jsonFoldingEnabled {
+            rebuildLineNumberCacheIfNeeded()
+            let lineIndex = max(0, logicalLineNumber(atUTF16Offset: safe.location) - 1)
+            let lineHeight = uniformLineHeight()
+            let matchY = textContainerInset.top + CGFloat(lineIndex) * lineHeight
+            let expectedTotalHeight = textContainerInset.top + textContainerInset.bottom
+                + CGFloat(max(cachedLineStarts.count, 1)) * lineHeight
+            let inset = adjustedContentInset
+            let minY = -inset.top
+            let requiredHeight = max(contentSize.height, expectedTotalHeight)
+            let maxY = max(minY, requiredHeight - bounds.height + inset.bottom)
+            let targetY = min(max(matchY - bounds.height * 0.40, minY), maxY)
+
+            // Compute exact X offset for the match on long lines (e.g. col 1,460).
+            let layoutSpan = NSRange(location: max(0, safe.location - 1), length: min(totalLength - max(0, safe.location - 1), max(1, safe.length + 2)))
+            layoutManager.ensureLayout(forCharacterRange: layoutSpan)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: NSRange(location: safe.location, length: max(1, min(safe.length, totalLength - safe.location))), actualCharacterRange: nil)
+            let matchRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            // Prefer TextKit's actual laid-out Y (handles CJK fallback heights and
+            // ultra-long lines that exceed CoreText's line-fragment width).
+            let actualMatchY = matchRect.height > 0
+                ? (matchRect.midY + textContainerInset.top)
+                : matchY
+            let resolvedRequiredHeight = max(requiredHeight, actualMatchY + bounds.height * 0.6)
+            let resolvedMaxY = max(minY, resolvedRequiredHeight - bounds.height + inset.bottom)
+            let resolvedTargetY = min(max(actualMatchY - bounds.height * 0.40, minY), resolvedMaxY)
+            // Fallback monospace width estimate if TextKit deferred laying out the long line.
+            let charWidth = (font?.pointSize ?? 14) * 0.60
+            let lineStart = cachedLineStarts.indices.contains(lineIndex) ? cachedLineStarts[lineIndex] : 0
+            let estimatedX = CGFloat(max(0, safe.location - lineStart)) * charWidth
+            let resolvedMinX = matchRect.minX > 0 || safe.location == lineStart ? matchRect.minX : estimatedX
+            let resolvedMaxX = matchRect.maxX > 0 || safe.location == lineStart ? matchRect.maxX : estimatedX + CGFloat(safe.length) * charWidth
+            let minX = -inset.left
+            let requiredWidth = max(contentSize.width, resolvedMaxX + textContainerInset.left + 160)
+            if requiredWidth > contentSize.width || resolvedRequiredHeight > contentSize.height {
+                contentSize = CGSize(width: requiredWidth, height: resolvedRequiredHeight)
+            }
+            let maxX = max(minX, requiredWidth - bounds.width + inset.right)
+            let visibleTextWidth = max(120, bounds.width - textContainerInset.left - 16)
+            let desiredX: CGFloat
+            if resolvedMaxX <= visibleTextWidth * 0.92 {
+                desiredX = minX
+            } else {
+                desiredX = resolvedMinX - visibleTextWidth * 0.28
+            }
+            let targetX = min(max(desiredX, minX), maxX)
+            let target = CGPoint(x: targetX, y: resolvedTargetY)
+            setContentOffset(target, animated: false)
+            captureViewportAnchor(allowLayoutQuery: false)
+            lastKnownContentOffset = contentOffset
+            setNeedsDisplayForViewportChange()
+            return
+        }
+
+        let ensureStart = max(0, safe.location - 1)
+        let ensureLen = min(totalLength - ensureStart, max(1, safe.length + 2))
+        layoutManager.ensureLayout(forCharacterRange: NSRange(location: ensureStart, length: ensureLen))
+        let glyphRange = layoutManager.glyphRange(
+            forCharacterRange: NSRange(location: safe.location, length: max(1, min(safe.length, totalLength - safe.location))),
+            actualCharacterRange: nil
         )
-        super.scrollRangeToVisible(range)
+        let rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        if !rect.isEmpty {
+            let inset = adjustedContentInset
+            let minY = -inset.top
+            let maxY = max(minY, contentSize.height - bounds.height + inset.bottom)
+            let targetY = min(max(rect.midY + textContainerInset.top - bounds.height * 0.40, minY), maxY)
+            setContentOffset(CGPoint(x: -inset.left, y: targetY), animated: false)
+        } else {
+            super.scrollRangeToVisible(safe)
+        }
+        captureViewportAnchor(allowLayoutQuery: false)
+        lastKnownContentOffset = contentOffset
+        setNeedsDisplayForViewportChange()
     }
 
     var isPostRestoreGuardActive: Bool {
@@ -3774,6 +4362,7 @@ final class LineNumberTextView: UITextView {
     }
 
     private func shouldRejectSelectionJump(_ range: UITextRange?) -> Bool {
+        if allowScrollReveal { return false }
         guard let range else { return false }
         let location = offset(from: beginningOfDocument, to: range.start)
         let length = offset(from: range.start, to: range.end)
@@ -3786,18 +4375,11 @@ final class LineNumberTextView: UITextView {
     private func rangeIsFarFromViewport(_ range: NSRange) -> Bool {
         rebuildLineNumberCacheIfNeeded()
         let targetLine = logicalLineNumber(atUTF16Offset: range.location)
-        // Prefer the live scroll position. After a tab restore the stored
-        // viewportAnchorLocation can briefly lag at 0/EOF while the user is
-        // already looking at the middle of the file; comparing against that
-        // stale anchor rejects the real click and "corrects" to the wrong line.
-        let visibleLocation: Int
-        if !textContainer.widthTracksTextView {
-            let lineHeight = uniformLineHeight()
-            let line = max(0, Int(floor(max(0, contentOffset.y - textContainerInset.top) / lineHeight)))
-            visibleLocation = cachedLineStarts.indices.contains(line) ? cachedLineStarts[line] : 0
-        } else {
-            visibleLocation = firstVisibleCharacterLocationByLayout()
-        }
+        // Always query TextKit's actual layout at the current scroll offset:
+        // CJK fallback fonts and ultra-long lines make unwrapped documents
+        // taller than `lineCount * uniformLineHeight()`, so fixed-height line
+        // division overflows in the second half of large logs.
+        let visibleLocation = firstVisibleCharacterLocationByLayout()
         let visibleLine = logicalLineNumber(atUTF16Offset: visibleLocation)
         let linesOnScreen = max(1, Int(bounds.height / uniformLineHeight()))
         return abs(targetLine - visibleLine) > linesOnScreen + 2
@@ -3823,8 +4405,76 @@ final class LineNumberTextView: UITextView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let raw = touches.first?.location(in: self)
+        let touch = touches.first
+        let raw = touch?.location(in: self)
+        if let raw {
+            let localX = raw.x - contentOffset.x
+            let localY = raw.y - contentOffset.y
+            let inVerticalTrack = bounds.width > 44 && localX >= bounds.width - 22
+            let inHorizontalTrack = showsHorizontalScrollIndicator && bounds.height > 44 && localY >= bounds.height - 22
+            if inVerticalTrack || inHorizontalTrack {
+                clickCorrectionArmed = false
+                super.touchesBegan(touches, with: event)
+                return
+            }
+        }
         let point = raw.map { contentPoint(for: $0) }
+        let tapCount = touch?.tapCount ?? 1
+        let isShiftClick = event?.modifierFlags.contains(.shift) == true
+
+        // Multi-click (double-click word, triple-click line) and Shift+Click
+        // must flow directly to UIKit's native text selection without being
+        // collapsed back to a zero-length caret.
+        if tapCount > 1 || isShiftClick {
+            clickStartPoint = point
+            lastHitPoint = point
+            clickIsDrag = true
+            clickCorrectionArmed = false
+            if let point {
+                let containerY = max(0, point.y - textContainerInset.top)
+                let bandWidth = textContainer.widthTracksTextView
+                    ? max(bounds.width, 1)
+                    : max(bounds.width, max(0, point.x - textContainerInset.left) + 200, 1)
+                let band = CGRect(
+                    x: 0,
+                    y: max(0, containerY - uniformLineHeight()),
+                    width: bandWidth,
+                    height: uniformLineHeight() * 3
+                )
+                layoutManager.ensureLayout(forBoundingRect: band, in: textContainer)
+            }
+            super.touchesBegan(touches, with: event)
+            return
+        }
+
+        // Single-clicking the line-number gutter (outside JSON fold icons)
+        // selects the entire logical line, matching Notepad++ / Xcode.
+        if let raw, let point, showLineNumbers, virtualSelectionRange == nil {
+            let localX = raw.x - contentOffset.x
+            let gutterHitWidth = max(0, gutterWidth - (jsonFoldingEnabled ? 18 : 2))
+            if localX >= 0, localX < gutterHitWidth {
+                clickStartPoint = point
+                lastHitPoint = point
+                clickIsDrag = true
+                clickCorrectionArmed = false
+                let index = characterIndex(atViewPoint: point)
+                let nsText = textStorage.string as NSString
+                if nsText.length > 0 {
+                    let safeIndex = min(max(0, index), nsText.length - 1)
+                    let lineRange = nsText.lineRange(for: NSRange(location: safeIndex, length: 0))
+                    becomeFirstResponder()
+                    if let startPos = position(from: beginningOfDocument, offset: lineRange.location),
+                       let endPos = position(from: beginningOfDocument, offset: NSMaxRange(lineRange)) {
+                        super.selectedTextRange = textRange(from: startPos, to: endPos)
+                    } else {
+                        selectedRange = lineRange
+                    }
+                    delegate?.textViewDidChangeSelection?(self)
+                }
+                return
+            }
+        }
+
         clickStartPoint = point
         lastHitPoint = point
         clickIsDrag = false
@@ -3843,18 +4493,22 @@ final class LineNumberTextView: UITextView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let point = touches.first?.location(in: self),
-           let start = clickStartPoint,
-           abs(point.y - start.y) > uniformLineHeight() * 2 || abs(point.x - start.x) > 12 {
-            // A drag extends the selection and is allowed to scroll.
-            clickIsDrag = true
-            clickCorrectionArmed = false
+        if let raw = touches.first?.location(in: self),
+           let start = clickStartPoint {
+            let point = contentPoint(for: raw)
+            if hypot(point.x - start.x, point.y - start.y) > 4 {
+                // Any real drag extends the selection and must never be
+                // collapsed back to a stationary click.
+                clickIsDrag = true
+                clickCorrectionArmed = false
+            }
         }
         super.touchesMoved(touches, with: event)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let raw = touches.first?.location(in: self) ?? clickStartPoint
+        let touch = touches.first
+        let raw = touch?.location(in: self) ?? clickStartPoint
         let point = raw.map { contentPoint(for: $0) } ?? clickStartPoint
         if let point, jsonFoldingEnabled, point.x <= textContainerInset.left + contentOffset.x {
             clickCorrectionArmed = false
@@ -3862,11 +4516,15 @@ final class LineNumberTextView: UITextView {
             return
         }
         super.touchesEnded(touches, with: event)
+        if (touch?.tapCount ?? 1) > 1 || selectedRange.length > 0 {
+            clickCorrectionArmed = false
+            return
+        }
         guard clickCorrectionArmed, !clickIsDrag else { return }
         correctSelectionAfterClick(at: point)
         restoreViewportIfClickJumped()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.clickCorrectionArmed, !self.clickIsDrag else { return }
+            guard let self, self.clickCorrectionArmed, !self.clickIsDrag, self.selectedRange.length == 0 else { return }
             self.correctSelectionAfterClick(at: self.clickStartPoint ?? point)
             self.restoreViewportIfClickJumped()
             self.clickCorrectionArmed = false
@@ -3910,101 +4568,34 @@ final class LineNumberTextView: UITextView {
         return CGPoint(x: x, y: y)
     }
 
-    /// Resolves a click from the line the user is looking at. TextKit's
-    /// non-contiguous hit testing can return the last glyph until that band
-    /// has been laid out; the line index does not depend on that cache.
+    /// Resolves a click from TextKit's actual laid-out line fragments at the
+    /// clicked coordinate. Always uses real layout rather than `y / lineHeight`
+    /// so CJK fallback glyphs and CoreText-broken ultra-long lines remain exact
+    /// all the way to the end of multi-megabyte unwrapped files.
     func characterIndex(atViewPoint point: CGPoint) -> Int {
         let length = textStorage.length
         guard length > 0 else { return 0 }
         let point = contentPoint(for: point)
         rebuildLineNumberCacheIfNeeded()
-        if textContainer.widthTracksTextView {
-            return wrappedCharacterIndex(at: point, length: length)
-        }
-        let lineHeight = uniformLineHeight()
-        let textY = point.y - textContainerInset.top
-        var lineIndex = Int(floor(textY / lineHeight))
-        if textY < 0 { lineIndex = 0 }
-        lineIndex = min(max(0, lineIndex), max(0, cachedLineStarts.count - 1))
-        let lineStart = cachedLineStarts[lineIndex]
-        let next = lineIndex + 1 < cachedLineStarts.count ? cachedLineStarts[lineIndex + 1] : length
-        let lineSpan = max(0, next - lineStart)
-        let newline = lineSpan > 0 && isNewline(at: lineStart + lineSpan - 1) ? 1 : 0
-        let contentLength = max(0, lineSpan - newline)
-        guard contentLength > 0 else { return lineStart }
-        layoutManager.ensureLayout(forCharacterRange: NSRange(location: lineStart, length: max(1, lineSpan)))
+        return layoutCharacterIndex(at: point, length: length)
+    }
+
+    private func layoutCharacterIndex(at point: CGPoint, length: Int) -> Int {
         let containerPoint = CGPoint(
             x: max(0, point.x - textContainerInset.left),
-            y: CGFloat(lineIndex) * lineHeight + lineHeight * 0.5
+            y: max(0, point.y - textContainerInset.top)
         )
-        var fraction: CGFloat = 0
-        let glyphCount = layoutManager.numberOfGlyphs
-        guard glyphCount > 0 else { return lineStart }
-        let glyph = min(
-            layoutManager.glyphIndex(for: containerPoint, in: textContainer, fractionOfDistanceThroughGlyph: &fraction),
-            glyphCount - 1
-        )
-        var index = layoutManager.characterIndexForGlyph(at: glyph)
-        if index < lineStart || index > lineStart + contentLength {
-            // glyphIndex fell through to EOF. Stay on this line and pick the
-            // glyph whose horizontal bounds contain the click, including
-            // full-width characters.
-            index = columnOnLine(
-                lineStart: lineStart,
-                lineSpan: max(lineSpan, 1),
-                contentLength: contentLength,
-                containerX: containerPoint.x
-            )
-            return index
-        }
-        if fraction >= 0.5, index < lineStart + contentLength { index += 1 }
-        return min(index, lineStart + contentLength)
-    }
-
-    private func columnOnLine(lineStart: Int, lineSpan: Int, contentLength: Int, containerX: CGFloat) -> Int {
-        let glyphs = layoutManager.glyphRange(
-            forCharacterRange: NSRange(location: lineStart, length: lineSpan),
-            actualCharacterRange: nil
-        )
-        guard glyphs.length > 0 else { return lineStart }
-        var low = glyphs.location
-        var high = glyphs.location + glyphs.length
-        while low < high {
-            let middle = low + (high - low) / 2
-            let rect = layoutManager.boundingRect(
-                forGlyphRange: NSRange(location: middle, length: 1),
-                in: textContainer
-            )
-            if containerX < rect.midX {
-                high = middle
-            } else {
-                low = middle + 1
-            }
-        }
-        let glyph = min(max(low, glyphs.location), glyphs.location + glyphs.length - 1)
-        let character = layoutManager.characterIndexForGlyph(at: glyph)
-        let rect = layoutManager.boundingRect(
-            forGlyphRange: NSRange(location: glyph, length: 1),
-            in: textContainer
-        )
-        var index = character
-        if containerX >= rect.midX { index += 1 }
-        return min(max(index, lineStart), lineStart + contentLength)
-    }
-
-    private func wrappedCharacterIndex(at point: CGPoint, length: Int) -> Int {
-        let containerPoint = CGPoint(
-            x: point.x - textContainerInset.left,
-            y: point.y - textContainerInset.top
-        )
+        let bandWidth = textContainer.widthTracksTextView
+            ? max(bounds.width, 1)
+            : max(bounds.width, containerPoint.x + 200, 1)
         let band = CGRect(
             x: 0,
             y: max(0, containerPoint.y - uniformLineHeight()),
-            width: max(bounds.width, 1),
+            width: bandWidth,
             height: uniformLineHeight() * 3
         )
         layoutManager.ensureLayout(forBoundingRect: band, in: textContainer)
-        if let emptyLineStart = emptyWrappedLineStart(at: containerPoint, length: length) {
+        if let emptyLineStart = emptyWrappedLineStart(at: containerPoint, length: length, bandWidth: bandWidth) {
             return emptyLineStart
         }
         let glyphCount = layoutManager.numberOfGlyphs
@@ -4034,13 +4625,13 @@ final class LineNumberTextView: UITextView {
 
     /// When the click lands on a wrapped empty line fragment, return that
     /// line's start. TextKit's glyphIndex often drifts to a neighbour glyph.
-    private func emptyWrappedLineStart(at containerPoint: CGPoint, length: Int) -> Int? {
+    private func emptyWrappedLineStart(at containerPoint: CGPoint, length: Int, bandWidth: CGFloat) -> Int? {
         guard length > 0, layoutManager.numberOfGlyphs > 0 else { return nil }
         var result: Int?
         let probe = CGRect(
             x: 0,
             y: max(0, containerPoint.y - 1),
-            width: max(textContainer.size.width, bounds.width, 1),
+            width: max(bandWidth, 1),
             height: max(2, uniformLineHeight())
         )
         layoutManager.enumerateLineFragments(forGlyphRange: layoutManager.glyphRange(forBoundingRect: probe, in: textContainer)) {
@@ -4066,7 +4657,7 @@ final class LineNumberTextView: UITextView {
     }
 
     private func correctSelectionAfterClick(at point: CGPoint?) {
-        guard let point, virtualSelectionRange == nil else { return }
+        guard let point, virtualSelectionRange == nil, selectedRange.length == 0 else { return }
         let index = characterIndex(atViewPoint: point)
         let corrected = NSRange(location: index, length: 0)
         // A stationary click always wins over TextKit's EOF/line-0 guess.
@@ -4108,8 +4699,11 @@ final class LineNumberTextView: UITextView {
 
     override func didAddSubview(_ subview: UIView) {
         super.didAddSubview(subview)
-        if subview !== gutterView, subview !== foldGutterTapView, subview !== overlayView {
+        if subview !== gutterView, subview !== foldGutterTapView, subview !== overlayView, subview !== searchUnderlayView {
             keepGutterOnTop()
+            if let searchUnderlayView, subviews.first !== searchUnderlayView {
+                insertSubview(searchUnderlayView, at: 0)
+            }
         }
     }
 
@@ -4166,13 +4760,6 @@ final class LineNumberTextView: UITextView {
         let textLength = textStorage.length
         let gutterWidth = band.width
         let originX = band.minX
-        let containerRect = CGRect(
-            x: 0,
-            y: band.minY - textContainerInset.top * 2,
-            width: min(max(textContainer.size.width, 1), 1_000_000),
-            height: band.height + textContainerInset.top * 2
-        )
-        let glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
         let numberFont = UIFont.monospacedDigitSystemFont(ofSize: max(font.pointSize - 2, 9), weight: .regular)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: numberFont,
@@ -4180,6 +4767,30 @@ final class LineNumberTextView: UITextView {
         ]
         // Monospaced digits: one measurement sizes every number.
         let digitSize = ("8" as NSString).size(withAttributes: attributes)
+
+        // Always derive line-number Y positions from TextKit's actual laid-out
+        // line fragments so CJK fallback heights and ultra-long lines (47 KB+)
+        // never drift or disappear in the second half of the document.
+        // During active scrollbar thumb dragging, query only the visible band
+        // without forcing synchronous layout so dragging stays 120fps; the full
+        // layout pass repaints immediately when the drag ends.
+        let queryMinY = isUserDraggingScrollbar ? (bounds.minY - 60) : (band.minY - textContainerInset.top * 2)
+        let queryHeight = isUserDraggingScrollbar ? (bounds.height + 120) : (band.height + textContainerInset.top * 2)
+        let containerRect = CGRect(
+            x: 0,
+            y: queryMinY,
+            width: min(max(textContainer.size.width, 1), 1_000_000),
+            height: queryHeight
+        )
+        let glyphRange: NSRange
+        if isUserDraggingScrollbar {
+            let cached = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: containerRect, in: textContainer)
+            glyphRange = cached.length > 0
+                ? cached
+                : layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        } else {
+            glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        }
         let symbolAttributes: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: max(font.pointSize - 2, 10), weight: .semibold),
             .foregroundColor: editorPalette.gutterForeground
@@ -5310,6 +5921,33 @@ private final class EditorOverlayView: UIView {
         context.saveGState()
         context.translateBy(x: -frame.minX, y: -frame.minY)
         owner.drawOverlays(in: frame)
+        context.restoreGState()
+    }
+}
+
+/// Paints search matches beneath the text canvas for its owning text view.
+private final class SearchHighlightUnderlayView: UIView {
+    weak var owner: LineNumberTextView?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let owner, let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.translateBy(x: -frame.minX, y: -frame.minY)
+        owner.isDrawingSearchUnderlay = true
+        owner.drawSearchUnderlay(in: frame)
+        owner.isDrawingSearchUnderlay = false
         context.restoreGState()
     }
 }
