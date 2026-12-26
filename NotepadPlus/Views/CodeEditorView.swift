@@ -535,6 +535,16 @@ struct CodeEditorView: UIViewRepresentable {
             context.coordinator.markConfigurationApplied(for: textView)
         }
         context.coordinator.refreshHighlighting(textView, force: receivedExternalText)
+
+        if isMarkdownPreviewPresented && !context.coordinator.wasMarkdownPreviewPresented {
+            context.coordinator.wasMarkdownPreviewPresented = true
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView else { return }
+                onMarkdownScroll?(textView.markdownViewportPosition())
+            }
+        } else if !isMarkdownPreviewPresented {
+            context.coordinator.wasMarkdownPreviewPresented = false
+        }
     }
 
     private func configure(_ textView: LineNumberTextView) {
@@ -679,6 +689,7 @@ struct CodeEditorView: UIViewRepresentable {
         private var viewportHighlightHoldGeneration: UInt = 0
         private var scrollPollTimer: ForegroundTimer?
         fileprivate var documentID: UUID?
+        fileprivate var wasMarkdownPreviewPresented = false
         private var isRestoringScrollOffset = false
         private var scrollRestorationToken = 0
         private var isSelectingAll = false
@@ -5813,38 +5824,115 @@ final class LineNumberTextView: UITextView {
         setNeedsDisplay()
     }
 
+    private func lineVerticalSpan(forZeroBasedLine lineIndex: Int) -> (minY: CGFloat, maxY: CGFloat) {
+        let totalLength = textStorage.length
+        guard totalLength > 0, cachedLineStarts.indices.contains(lineIndex) else {
+            return (0, uniformLineHeight())
+        }
+        let start = cachedLineStarts[lineIndex]
+        let nextLineStart = lineIndex + 1 < cachedLineStarts.count ? cachedLineStarts[lineIndex + 1] : totalLength
+        let rawLength = max(0, nextLineStart - start)
+        // Exclude trailing newline when the line has content so TextKit does not
+        // include an empty extra line fragment below wrapped text.
+        var measuredLength = rawLength
+        if measuredLength > 1, isNewline(at: start + measuredLength - 1) {
+            measuredLength -= 1
+            if measuredLength > 1, isNewline(at: start + measuredLength - 1) {
+                measuredLength -= 1
+            }
+        }
+        let charRange = NSRange(location: min(start, max(0, totalLength - 1)), length: max(1, min(measuredLength, totalLength - min(start, max(0, totalLength - 1)))))
+        layoutManager.ensureLayout(forCharacterRange: charRange)
+        let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+        let glyphCount = layoutManager.numberOfGlyphs
+        guard glyphRange.length > 0, glyphRange.location < glyphCount else {
+            let fallbackY = CGFloat(lineIndex) * uniformLineHeight()
+            return (fallbackY, fallbackY + uniformLineHeight())
+        }
+        let firstGlyph = glyphRange.location
+        let lastGlyph = min(glyphCount - 1, NSMaxRange(glyphRange) - 1)
+        let firstRect = layoutManager.lineFragmentRect(forGlyphAt: firstGlyph, effectiveRange: nil)
+        let lastRect = firstGlyph == lastGlyph
+            ? firstRect
+            : layoutManager.lineFragmentRect(forGlyphAt: lastGlyph, effectiveRange: nil)
+        let minY = min(firstRect.minY, lastRect.minY)
+        let maxY = max(firstRect.maxY, lastRect.maxY, minY + 1)
+        return (minY, maxY)
+    }
+
     func markdownViewportPosition() -> MarkdownScrollPosition {
         rebuildLineNumberCacheIfNeeded()
-        guard textStorage.length > 0 else { return MarkdownScrollPosition() }
-        let y = max(0, contentOffset.y - textContainerInset.top)
-        let glyph = layoutManager.glyphIndex(for: CGPoint(x: textContainer.lineFragmentPadding, y: y), in: textContainer)
-        let character = min(textStorage.length - 1, layoutManager.characterIndexForGlyph(at: glyph))
+        let totalLength = textStorage.length
+        guard totalLength > 0 else { return MarkdownScrollPosition() }
+        let totalLines = max(1, cachedLineStarts.count)
+        let inset = adjustedContentInset
+        let minOffsetY = -inset.top
+        let visibleHeight = max(1, bounds.height - inset.top - inset.bottom)
+        let contentHeight = max(visibleHeight, contentSize.height)
+        let extent = max(0, contentHeight - visibleHeight)
+        let clampedOffset = min(extent, max(0, contentOffset.y - minOffsetY))
+        let progress = extent > 0 ? Double(clampedOffset / extent) : 0
+
+        if progress <= 0.0005 {
+            return MarkdownScrollPosition(sourceLine: 1, progress: 0)
+        }
+        if progress >= 0.9995 {
+            return MarkdownScrollPosition(sourceLine: Double(totalLines) + 1.0, progress: 1)
+        }
+
+        // Proportional viewport anchor: matches MarkdownPreviewBridge's
+        // `anchorY = y + progress * innerH`, so top aligns at top, center at
+        // center, and bottom at bottom even when rendered heights differ.
+        let anchorContentY = clampedOffset + CGFloat(progress) * visibleHeight
+        let containerY = max(0, anchorContentY - textContainerInset.top)
+        let probeRect = CGRect(
+            x: 0,
+            y: max(0, containerY - uniformLineHeight() * 2),
+            width: max(bounds.width, 1),
+            height: uniformLineHeight() * 4
+        )
+        layoutManager.ensureLayout(forBoundingRect: probeRect, in: textContainer)
+        let glyphCount = layoutManager.numberOfGlyphs
+        guard glyphCount > 0 else {
+            return MarkdownScrollPosition(sourceLine: 1 + progress * Double(totalLines), progress: progress)
+        }
+        let glyph = min(
+            layoutManager.glyphIndex(for: CGPoint(x: textContainer.lineFragmentPadding, y: containerY), in: textContainer),
+            glyphCount - 1
+        )
+        let character = min(totalLength - 1, layoutManager.characterIndexForGlyph(at: glyph))
         let line = logicalLineNumber(atUTF16Offset: character)
-        let start = cachedLineStarts[line - 1]
-        let end = line < cachedLineStarts.count ? cachedLineStarts[line] : textStorage.length
-        let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: start, length: max(1, end - start)), actualCharacterRange: nil)
-        let bounds = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
-        let fraction = min(1, max(0, (y - bounds.minY) / max(1, bounds.height)))
-        let extent = max(0, contentSize.height - self.bounds.height + adjustedContentInset.bottom)
-        return MarkdownScrollPosition(sourceLine: Double(line) + Double(fraction), progress: extent > 0 ? Double(max(0, contentOffset.y) / extent) : 0)
+        let span = lineVerticalSpan(forZeroBasedLine: max(0, line - 1))
+        let fraction = min(1, max(0, (containerY - span.minY) / max(1, span.maxY - span.minY)))
+        return MarkdownScrollPosition(sourceLine: Double(line) + Double(fraction), progress: progress)
     }
 
     func scrollToMarkdownPosition(_ position: MarkdownScrollPosition) {
         rebuildLineNumberCacheIfNeeded()
-        let index = min(cachedLineStarts.count - 1, max(0, Int(position.sourceLine) - 1))
-        let start = cachedLineStarts[index]
-        let end = index + 1 < cachedLineStarts.count ? cachedLineStarts[index + 1] : textStorage.length
-        var y: CGFloat = 0
-        if end > start {
-            let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: start, length: end - start), actualCharacterRange: nil)
-            let bounds = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
-            y = bounds.minY + CGFloat(position.sourceLine - floor(position.sourceLine)) * bounds.height + textContainerInset.top
+        let totalLines = max(1, cachedLineStarts.count)
+        let inset = adjustedContentInset
+        let minOffsetY = -inset.top
+        let visibleHeight = max(1, bounds.height - inset.top - inset.bottom)
+        let contentHeight = max(visibleHeight, contentSize.height)
+        let extent = max(0, contentHeight - visibleHeight)
+        guard extent > 0 else { return }
+
+        if position.sourceLine <= 1.001 || position.progress <= 0.0005 {
+            setContentOffset(CGPoint(x: contentOffset.x, y: minOffsetY), animated: false)
+            return
         }
-        let maximum = max(0, contentSize.height - bounds.height + adjustedContentInset.bottom)
-        // Do not snap with progress — large Markdown previews send continuous
-        // progress while the scrollbar is dragged, and the old 0 / 0.9999
-        // clamps yanked the editor to the top or bottom mid-drag.
-        setContentOffset(CGPoint(x: contentOffset.x, y: min(maximum, max(0, y))), animated: false)
+        if position.sourceLine >= Double(totalLines) + 0.999 || position.progress >= 0.9995 {
+            setContentOffset(CGPoint(x: contentOffset.x, y: minOffsetY + extent), animated: false)
+            return
+        }
+
+        let zeroBased = min(totalLines - 1, max(0, Int(floor(position.sourceLine)) - 1))
+        let frac = min(1, max(0, position.sourceLine - floor(position.sourceLine)))
+        let span = lineVerticalSpan(forZeroBasedLine: zeroBased)
+        let anchorContentY = textContainerInset.top + span.minY + CGFloat(frac) * max(1, span.maxY - span.minY)
+        // Exact inverse of `anchorContentY = clampedOffset * (contentHeight / extent)`
+        let targetOffset = min(extent, max(0, anchorContentY * (extent / contentHeight)))
+        setContentOffset(CGPoint(x: contentOffset.x, y: minOffsetY + targetOffset), animated: false)
     }
 
     private func rebuildLineNumberCacheIfNeeded() {

@@ -562,6 +562,9 @@ final class EditorPreferences: ObservableObject {
     @AppStorage("editor.markdownPreviewStyle") private var markdownPreviewStyleRaw = MarkdownPreviewStyle.github.rawValue {
         willSet { objectWillChange.send() }
     }
+    @AppStorage("editor.markdownPreviewZoom") var markdownPreviewZoom = 1.0 {
+        willSet { objectWillChange.send() }
+    }
     @AppStorage("editor.customBackgroundHex") var customBackgroundHex = "#20242B" {
         willSet { objectWillChange.send() }
     }
@@ -806,6 +809,21 @@ final class EditorPreferences: ObservableObject {
     var markdownPreviewStyle: MarkdownPreviewStyle {
         get { MarkdownPreviewStyle(rawValue: markdownPreviewStyleRaw) ?? .github }
         set { markdownPreviewStyleRaw = newValue.rawValue }
+    }
+
+    var clampedMarkdownPreviewZoom: Double {
+        let value = markdownPreviewZoom.isFinite ? markdownPreviewZoom : 1.0
+        return min(2.5, max(0.7, value))
+    }
+
+    func adjustMarkdownPreviewZoom(by delta: Double) {
+        let next = (clampedMarkdownPreviewZoom + delta)
+        let snapped = (next * 20).rounded() / 20
+        markdownPreviewZoom = min(2.5, max(0.7, snapped))
+    }
+
+    func resetMarkdownPreviewZoom() {
+        markdownPreviewZoom = 1.0
     }
 
     var interfaceLanguage: AppLanguage {

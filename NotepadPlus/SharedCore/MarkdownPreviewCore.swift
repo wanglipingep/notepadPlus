@@ -78,23 +78,37 @@ enum MarkdownHTMLRenderer {
             : body(markdown)
     }
 
+    static func lineCount(of markdown: String) -> Int {
+        guard !markdown.isEmpty else { return 1 }
+        var count = 1
+        for byte in markdown.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+
     static func render(
         _ markdown: String,
         theme: String,
         style: String = MarkdownPreviewStyle.github.rawValue,
+        zoom: Double = 1.0,
         emptyMessage: String
     ) -> String {
         let content = renderBody(markdown, emptyMessage: emptyMessage)
         let rootClass = rootClassName(theme: theme, style: style)
+        let totalLines = lineCount(of: markdown)
+        let safeZoom = zoom.isFinite ? min(2.5, max(0.7, zoom)) : 1.0
+        let zoomStyle = abs(safeZoom - 1.0) > 0.001 ? " style=\"--zoom:\(String(format: "%.2f", safeZoom))\"" : ""
         return """
         <!doctype html>
-        <html class="\(rootClass)">
+        <html class="\(rootClass)"\(zoomStyle)>
         <head>
           <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no">
           <style>
             :root {
               color-scheme: light dark;
+              --zoom: 1;
               --bg: #ffffff; --canvas: #f6f8fa; --fg: #24292f; --muted: #57606a;
               --border: #d8dee4; --soft-border: #eaeef2; --accent: #2da44e;
               --accent-soft: #dafbe1; --code: #f6f8fa; --quote: #f0fdf4;
@@ -257,10 +271,10 @@ enum MarkdownHTMLRenderer {
 
             * { box-sizing:border-box; }
             .markdown-body { -webkit-user-select:text; user-select:text; }
-            html, body { margin:0; min-height:100%; background:var(--canvas); }
-            body { color:var(--fg); font:var(--body-size)/var(--body-line) var(--body-font); }
-            .markdown-body { max-width:var(--maxw); min-height:100vh; margin:0 auto; padding:var(--pad-y) var(--pad-x) 72px;
-              background:var(--bg); box-shadow:var(--shadow); overflow-wrap:anywhere; border-radius:var(--radius); }
+            html, body { margin:0; width:100%; max-width:100%; min-height:100%; background:var(--bg); overflow-x:hidden; }
+            body { color:var(--fg); font:calc(var(--body-size) * var(--zoom))/var(--body-line) var(--body-font); -webkit-text-size-adjust:100%; }
+            .markdown-body { width:100%; max-width:100%; min-height:100vh; margin:0; padding:var(--pad-y) clamp(20px, 4vw, 56px) 72px;
+              background:var(--bg); overflow-wrap:anywhere; }
             h1,h2,h3,h4,h5,h6 { margin:1.7em 0 .65em; line-height:1.28; font-weight:700; letter-spacing:-.018em; }
             h1 { margin-top:.25em; padding-bottom:.38em; border-bottom:1px solid var(--border); font-size:var(--h1-size); }
             h2 { padding-bottom:.3em; border-bottom:1px solid var(--soft-border); font-size:var(--h2-size); }
@@ -269,9 +283,9 @@ enum MarkdownHTMLRenderer {
             a:hover { text-decoration:underline; } strong { font-weight:700; }
             code { padding:.18em .38em; border:1px solid color-mix(in srgb,var(--border) 65%,transparent);
               border-radius:6px; background:var(--code); font:85%/1.55 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; }
-            pre { position:relative; margin:1.25em 0; padding:18px 20px; overflow:auto; border:1px solid var(--border);
+            pre { position:relative; max-width:100%; margin:1.25em 0; padding:1.1em 1.25em; overflow:auto; border:1px solid var(--border);
               border-radius:var(--radius); background:var(--code); box-shadow:inset 3px 0 0 var(--accent); }
-            pre code { padding:0; border:0; background:transparent; font-size:13.5px; white-space:pre; }
+            pre code { padding:0; border:0; background:transparent; font-size:.85em; white-space:pre; }
             pre[data-language]:not([data-language=""])::after { content:attr(data-language); position:absolute; top:8px; right:10px;
               color:var(--muted); font:700 10px/1 ui-monospace,monospace; text-transform:uppercase; letter-spacing:.08em; }
             blockquote { margin:1.25em 0; padding:11px 18px; border-left:4px solid var(--accent); border-radius:0 8px 8px 0;
@@ -289,9 +303,10 @@ enum MarkdownHTMLRenderer {
             .empty { display:grid; place-items:center; min-height:60vh; color:var(--muted); text-align:center; }
             .empty span { display:block; color:var(--accent); font-size:44px; } .empty p { max-width:320px; }
             @media (max-width:620px) { .markdown-body { padding:28px 24px 55px; } }
+            @media (max-width:460px) { .markdown-body { padding:20px 16px 48px; } }
           </style>
         </head>
-        <body><main class="markdown-body">\(content)</main></body>
+        <body><main class="markdown-body" data-total-lines="\(totalLines)">\(content)</main></body>
         </html>
         """
     }
@@ -303,9 +318,9 @@ enum MarkdownHTMLRenderer {
     private static let codeSpanRegex = try! NSRegularExpression(pattern: #"`([^`]+)`"#)
     private static let imageRegex = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^\s)]+)(?:\s+&quot;[^&]*&quot;)?\)"#)
     private static let linkRegex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^\s)]+)(?:\s+&quot;[^&]*&quot;)?\)"#)
-    private static let boldRegex = try! NSRegularExpression(pattern: #"\*\*([^*]+)\*\*|__([^_]+)__"#)
+    private static let boldRegex = try! NSRegularExpression(pattern: #"\*\*([^*]+)\*\*|(?<![A-Za-z0-9_])__([^_]+)__(?![A-Za-z0-9_])"#)
     private static let strikeRegex = try! NSRegularExpression(pattern: #"~~([^~]+)~~"#)
-    private static let italicRegex = try! NSRegularExpression(pattern: #"(?<!\*)\*([^*]+)\*(?!\*)|(?<!_)_([^_]+)_(?!_)"#)
+    private static let italicRegex = try! NSRegularExpression(pattern: #"(?<!\*)\*([^*]+)\*(?!\*)|(?<![A-Za-z0-9_])_([^_]+)_(?![A-Za-z0-9_])"#)
 
     private static func matchesFull(_ regex: NSRegularExpression, in string: String) -> Bool {
         let range = NSRange(location: 0, length: (string as NSString).length)
@@ -392,7 +407,15 @@ enum MarkdownHTMLRenderer {
             }
             if let item = listItem(line) {
                 flushParagraph()
-                if listKind != item.kind { closeList(); listKind = item.kind; output.append("<\(item.kind)>") }
+                if listKind != item.kind {
+                    closeList()
+                    listKind = item.kind
+                    if item.kind == "ol", let start = item.startNumber, start != 1 {
+                        output.append("<ol start=\"\(start)\">")
+                    } else {
+                        output.append("<\(item.kind)>")
+                    }
+                }
                 if let checked = item.checked {
                     output.append("<li \(sourceAttributes(index, index)) class=\"task\"><input type=\"checkbox\" disabled \(checked ? "checked" : "")>\(inline(item.text))</li>")
                 } else {
@@ -423,7 +446,7 @@ enum MarkdownHTMLRenderer {
         return (hashes, String(trimmed.dropFirst(hashes + 1)))
     }
 
-    private static func listItem(_ line: String) -> (kind: String, text: String, checked: Bool?)? {
+    private static func listItem(_ line: String) -> (kind: String, text: String, checked: Bool?, startNumber: Int?)? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard let first = trimmed.first else { return nil }
         let nsTrimmed = trimmed as NSString
@@ -431,13 +454,16 @@ enum MarkdownHTMLRenderer {
         if first == "-" || first == "+" || first == "*" {
             if let match = unorderedListRegex.firstMatch(in: trimmed, range: fullRange) {
                 var text = nsTrimmed.substring(from: NSMaxRange(match.range))
-                if text.hasPrefix("[ ] ") { text.removeFirst(4); return ("ul", text, false) }
-                if text.lowercased().hasPrefix("[x] ") { text.removeFirst(4); return ("ul", text, true) }
-                return ("ul", text, nil)
+                if text.hasPrefix("[ ] ") { text.removeFirst(4); return ("ul", text, false, nil) }
+                if text.lowercased().hasPrefix("[x] ") { text.removeFirst(4); return ("ul", text, true, nil) }
+                return ("ul", text, nil, nil)
             }
         } else if first.isASCII && first.isNumber {
             if let match = orderedListRegex.firstMatch(in: trimmed, range: fullRange) {
-                return ("ol", nsTrimmed.substring(from: NSMaxRange(match.range)), nil)
+                let prefix = nsTrimmed.substring(with: match.range)
+                let digits = prefix.prefix(while: { $0.isASCII && $0.isNumber })
+                let startNumber = Int(digits) ?? 1
+                return ("ol", nsTrimmed.substring(from: NSMaxRange(match.range)), nil, startNumber)
             }
         }
         return nil
@@ -573,99 +599,208 @@ enum MarkdownPreviewBridge {
     static let script = #"""
     (() => {
       let applying = false, scheduled = false, generation = 0;
-      let cachedMetrics = null;
-      const invalidateMetrics = () => { cachedMetrics = null; };
-      const metrics = () => {
-        if (!cachedMetrics) {
-          const scrollY = window.scrollY;
-          const nodes = document.querySelectorAll('[data-source-line]');
-          const list = new Array(nodes.length);
-          for (let i = 0; i < nodes.length; i++) {
-            const el = nodes[i];
-            const rect = el.getBoundingClientRect();
-            list[i] = {
-              top: rect.top + scrollY,
-              height: Math.max(1, rect.height),
-              start: Number(el.dataset.sourceLine),
-              end: Number(el.dataset.sourceEnd)
-            };
+      let cachedModel = null;
+      let lastSynced = null;
+      const invalidateMetrics = () => { cachedModel = null; };
+      const getModel = () => {
+        const scrollH = Math.max(1, document.documentElement.scrollHeight);
+        const innerH = Math.max(1, window.innerHeight);
+        if (cachedModel && cachedModel.scrollH === scrollH && cachedModel.innerH === innerH) {
+          return cachedModel;
+        }
+        const scrollY = window.scrollY;
+        const ext = Math.max(0, scrollH - innerH);
+        const nodes = document.querySelectorAll('[data-source-line]');
+        const knots = [{ line: 1, y: 0 }];
+        let maxLine = 1;
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const start = Number(el.dataset.sourceLine);
+          const end = Math.max(start, Number(el.dataset.sourceEnd) || start);
+          if (!Number.isFinite(start) || start < 1) continue;
+          const rect = el.getBoundingClientRect();
+          const top = Math.max(0, rect.top + scrollY);
+          const bottom = Math.max(top + 1, rect.bottom + scrollY);
+          const prev = knots[knots.length - 1];
+          if (start > prev.line) {
+            knots.push({ line: start, y: Math.max(prev.y, top) });
+          } else if (start === prev.line && knots.length > 1 && top > prev.y) {
+            prev.y = top;
           }
-          cachedMetrics = list;
+          const endLine = end + 1;
+          const last = knots[knots.length - 1];
+          if (endLine > last.line) {
+            knots.push({ line: endLine, y: Math.max(last.y, bottom) });
+          } else if (bottom > last.y) {
+            last.y = bottom;
+          }
+          if (endLine > maxLine) maxLine = endLine;
         }
-        return cachedMetrics;
+        const main = document.querySelector('main');
+        const declaredTotal = main ? Number(main.dataset.totalLines) : 0;
+        const finalLine = Math.max(maxLine, Number.isFinite(declaredTotal) && declaredTotal > 0 ? declaredTotal + 1 : maxLine);
+        const tail = knots[knots.length - 1];
+        if (finalLine > tail.line) {
+          knots.push({ line: finalLine, y: Math.max(tail.y, scrollH) });
+        } else if (scrollH > tail.y) {
+          tail.y = scrollH;
+        }
+        cachedModel = { knots, scrollH, innerH, ext };
+        return cachedModel;
       };
-      const extent = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-      function position() {
-        const y = window.scrollY, list = metrics();
-        if (!list.length) return {line: 1, progress: 0};
-        let lo = 0, hi = list.length - 1, idx = 0;
-        while (lo <= hi) {
+      const yForLine = (model, line) => {
+        const { knots, scrollH } = model;
+        if (!knots.length) return 0;
+        if (line <= knots[0].line) return knots[0].y;
+        const last = knots[knots.length - 1];
+        if (line >= last.line) return last.y;
+        let lo = 0, hi = knots.length - 1;
+        while (lo + 1 < hi) {
           const mid = (lo + hi) >> 1;
-          if (list[mid].top <= y + 1) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+          if (knots[mid].line <= line) lo = mid; else hi = mid;
         }
-        const m = list[idx];
-        const fraction = Math.max(0, Math.min(1, (y - m.top) / m.height));
-        const ext = extent();
-        return {line: m.start + fraction * (m.end - m.start + 1), progress: ext ? y / ext : 0};
+        const a = knots[lo], b = knots[hi];
+        const dl = b.line - a.line;
+        const t = dl > 0 ? Math.max(0, Math.min(1, (line - a.line) / dl)) : 0;
+        return Math.max(0, Math.min(scrollH, a.y + t * (b.y - a.y)));
+      };
+      const lineForY = (model, y) => {
+        const { knots } = model;
+        if (!knots.length) return 1;
+        if (y <= knots[0].y) return knots[0].line;
+        const last = knots[knots.length - 1];
+        if (y >= last.y) return last.line;
+        let lo = 0, hi = knots.length - 1;
+        while (lo + 1 < hi) {
+          const mid = (lo + hi) >> 1;
+          if (knots[mid].y <= y) lo = mid; else hi = mid;
+        }
+        const a = knots[lo], b = knots[hi];
+        const dy = b.y - a.y;
+        const t = dy > 0 ? Math.max(0, Math.min(1, (y - a.y) / dy)) : 0;
+        return a.line + t * (b.line - a.line);
+      };
+      function position() {
+        const model = getModel();
+        const y = Math.max(0, window.scrollY);
+        const ext = model.ext;
+        const progress = ext > 0 ? Math.max(0, Math.min(1, y / ext)) : 0;
+        const anchorY = ext > 0 ? (y + progress * model.innerH) : 0;
+        return { line: lineForY(model, anchorY), progress };
       }
       function scrollToPosition(line, progress) {
-        const list = metrics();
-        let m = null;
-        if (list.length) {
-          let lo = 0, hi = list.length - 1, idx = 0;
-          while (lo <= hi) {
-            const mid = (lo + hi) >> 1;
-            if (list[mid].start <= line) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+        const model = getModel();
+        const ext = model.ext;
+        let targetY = 0;
+        if (ext > 0) {
+          if (Number.isFinite(line) && model.knots.length > 1) {
+            const elemY = yForLine(model, line);
+            targetY = elemY * (ext / model.scrollH);
+          } else if (Number.isFinite(progress)) {
+            targetY = Math.max(0, Math.min(1, progress)) * ext;
           }
-          m = list[idx];
+          targetY = Math.max(0, Math.min(ext, targetY));
         }
-        const ext = extent();
-        let y = 0;
-        if (m) {
-          y = m.top + Math.max(0, Math.min(1, (line - m.start) / (m.end - m.start + 1))) * m.height;
-        } else if (ext > 0 && Number.isFinite(progress)) {
-          y = Math.max(0, Math.min(1, progress)) * ext;
-        }
+        lastSynced = { line, progress };
         applying = true;
         const token = ++generation;
-        window.scrollTo(0, Math.max(0, Math.min(ext, y)));
+        window.scrollTo({ left: 0, top: targetY, behavior: 'instant' });
         clearTimeout(window.__notepadMarkdownRelease);
         window.__notepadMarkdownRelease = setTimeout(() => {
           if (token === generation) applying = false;
         }, 180);
       }
+      function resync(line, progress) {
+        invalidateMetrics();
+        const targetLine = Number.isFinite(line) ? line : (lastSynced ? lastSynced.line : 1);
+        const targetProgress = Number.isFinite(progress) ? progress : (lastSynced ? lastSynced.progress : 0);
+        applying = true;
+        const token = ++generation;
+        requestAnimationFrame(() => {
+          invalidateMetrics();
+          scrollToPosition(targetLine, targetProgress);
+          if (token === generation) {
+            clearTimeout(window.__notepadMarkdownRelease);
+            window.__notepadMarkdownRelease = setTimeout(() => {
+              if (token === generation) applying = false;
+            }, 180);
+          }
+        });
+      }
+      function setZoom(zoom, line, progress) {
+        const clamped = Number.isFinite(zoom) ? Math.min(2.5, Math.max(0.7, zoom)) : 1.0;
+        document.documentElement.style.setProperty('--zoom', clamped.toFixed(2));
+        resync(line, progress);
+      }
       window.notepadMarkdown = {
-        position, scrollToPosition,
+        position, scrollToPosition, invalidateMetrics, resync, setZoom,
         copyText: () => window.getSelection().toString() || document.querySelector('main').innerText,
-        updateBody: (bodyHTML, className, line, progress) => {
+        updateBody: (bodyHTML, className, line, progress, totalLines) => {
           if (className && document.documentElement.className !== className) {
             document.documentElement.className = className;
           }
-          document.querySelector('main').innerHTML = bodyHTML;
+          const main = document.querySelector('main');
+          if (Number.isFinite(totalLines) && totalLines > 0) {
+            main.dataset.totalLines = String(totalLines);
+          }
+          main.innerHTML = bodyHTML;
           invalidateMetrics();
           scrollToPosition(line, progress);
         },
         update: (html, line, progress) => {
           const parsed = new DOMParser().parseFromString(html, 'text/html');
           document.documentElement.className = parsed.documentElement.className;
-          document.querySelector('main').innerHTML = parsed.querySelector('main').innerHTML;
+          const parsedMain = parsed.querySelector('main');
+          const main = document.querySelector('main');
+          if (parsedMain && parsedMain.dataset.totalLines) {
+            main.dataset.totalLines = parsedMain.dataset.totalLines;
+          }
+          main.innerHTML = parsedMain ? parsedMain.innerHTML : '';
           invalidateMetrics();
           scrollToPosition(line, progress);
         }
       };
-      window.addEventListener('resize', invalidateMetrics, {passive: true});
+      const handleLayoutChange = () => {
+        invalidateMetrics();
+        if (lastSynced) {
+          scrollToPosition(lastSynced.line, lastSynced.progress);
+        }
+      };
+      window.addEventListener('resize', handleLayoutChange, {passive: true});
+      if (typeof ResizeObserver !== 'undefined') {
+        const main = document.querySelector('main');
+        if (main) {
+          let lastWidth = main.clientWidth;
+          new ResizeObserver(() => {
+            invalidateMetrics();
+            if (main.clientWidth !== lastWidth) {
+              lastWidth = main.clientWidth;
+              if (lastSynced) scrollToPosition(lastSynced.line, lastSynced.progress);
+            }
+          }).observe(main);
+        }
+      }
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(invalidateMetrics);
+      }
       window.addEventListener('scroll', () => {
         if (applying || scheduled) return;
         scheduled = true;
         requestAnimationFrame(() => {
           scheduled = false;
-          if (!applying) window.webkit.messageHandlers.markdownViewport.postMessage(position());
+          if (!applying) {
+            const pos = position();
+            lastSynced = pos;
+            window.webkit.messageHandlers.markdownViewport.postMessage(pos);
+          }
         });
       }, {passive: true});
       document.addEventListener('load', event => {
         if (event.target.tagName === 'IMG') {
           invalidateMetrics();
-          window.webkit.messageHandlers.markdownViewport.postMessage(position());
+          const pos = position();
+          lastSynced = pos;
+          window.webkit.messageHandlers.markdownViewport.postMessage(pos);
         }
       }, true);
     })();

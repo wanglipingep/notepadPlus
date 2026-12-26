@@ -76,7 +76,22 @@ final class MarkdownWebKitRegression: NSObject, WKNavigationDelegate, WKScriptMe
                 precondition(result["heading"] as? String == "已实时更新" && themeClasses.contains("dark"))
                 precondition(abs((result["line"] as! Double) - lastPosition!["line"]!) < 1.1)
                 print("PASS: in-place content/theme refresh keeps the viewport instead of returning to the top")
-                print("WebKit integration: 4 regression scenarios passed")
+
+                // Regression: zooming via CSS --zoom (keeping WKWebView.pageZoom
+                // and scrollView.zoomScale at 1.0) must scale typography, reflow
+                // without horizontal overflow or drift, and reach the bottom cleanly.
+                let baseFontSize = try await js("return parseFloat(getComputedStyle(document.body).fontSize)") as! Double
+                _ = try await js("window.notepadMarkdown.setZoom(1.6,83,0.4);await new Promise(r=>setTimeout(r,220));return true")
+                let zoomed = try await js("return {fontSize:parseFloat(getComputedStyle(document.body).fontSize),line:window.notepadMarkdown.position().line,scrollX:window.scrollX,scrollWidth:document.documentElement.scrollWidth,innerWidth:window.innerWidth}") as! [String: Double]
+                precondition(zoomed["fontSize"]! > baseFontSize * 1.5, "CSS zoom did not scale body font size: base=\(baseFontSize), zoomed=\(zoomed)")
+                precondition(abs(zoomed["line"]! - 83) < 1.1, "zoomed line drifted: \(zoomed)")
+                precondition(zoomed["scrollX"]! == 0 && zoomed["scrollWidth"]! <= zoomed["innerWidth"]! + 2, "zoomed preview overflowed horizontally: \(zoomed)")
+                let totalLines = Double(MarkdownHTMLRenderer.lineCount(of: Self.source))
+                _ = try await js("window.notepadMarkdown.scrollToPosition(line,1.0);await new Promise(r=>setTimeout(r,220));return true", args: ["line": totalLines + 1])
+                let bottom = try await js("return {scrollY:window.scrollY,maxY:Math.max(0,document.documentElement.scrollHeight-window.innerHeight),scrollX:window.scrollX}") as! [String: Double]
+                precondition(abs(bottom["scrollY"]! - bottom["maxY"]!) <= 2 && bottom["scrollX"]! == 0, "bottom alignment failed: \(bottom)")
+                print("PASS: CSS zoom scales text cleanly with zero horizontal overflow and aligns accurately from top to bottom")
+                print("WebKit integration: 5 regression scenarios passed")
                 fflush(stdout)
                 exit(0)
             } catch { fatalError("WebKit regression failed: \(error)") }

@@ -7,12 +7,12 @@
 **写给 Mac 的原生文本与代码编辑器 · Native Notepad++ Alternative for macOS**
 
 [![Latest Release](https://img.shields.io/github/v/release/wanglipingep/notepadPlus?label=Release&color=1f883d)](https://github.com/wanglipingep/notepadPlus/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS-14.0%2B%20(Apple%20Silicon%20%26%20Intel)-0d6efd)](#下载与安装v2915--build-36)
+[![Platform](https://img.shields.io/badge/macOS-14.0%2B%20(Apple%20Silicon%20%26%20Intel)-0d6efd)](#下载与安装v2916--build-37)
 [![Built With](https://img.shields.io/badge/SwiftUI-Mac%20Catalyst-F05138)](#从源码构建与测试)
 [![Offline](https://img.shields.io/badge/100%25%20Offline-No%20Signup-2ea043)](#核心能力一览)
 [![Downloads](https://img.shields.io/github/downloads/wanglipingep/notepadPlus/total?label=Downloads&color=6f42c1)](https://github.com/wanglipingep/notepadPlus/releases)
 
-**[⬇️ 下载最新 Universal DMG (v2.9.15)](https://github.com/wanglipingep/notepadPlus/releases/latest)** ·
+**[⬇️ 下载最新 Universal DMG (v2.9.16)](https://github.com/wanglipingep/notepadPlus/releases/latest)** ·
 **[✨ 官网与交互式动画指南](https://wanglp.cn:8081/notepadplus/)** ·
 **[📝 完整更新日志](NotepadPlus/CHANGELOG.md)** ·
 **[🌐 English Overview](#-english-overview)**
@@ -73,16 +73,16 @@
 
 ---
 
-## 下载与安装（v2.9.15 · Build 36）
+## 下载与安装（v2.9.16 · Build 37）
 
-- **GitHub Releases（推荐）**：前往 **[Releases 页面](https://github.com/wanglipingep/notepadPlus/releases/latest)** 下载 `NotepadPlus-2.9.15-universal.dmg`
+- **GitHub Releases（推荐）**：前往 **[Releases 页面](https://github.com/wanglipingep/notepadPlus/releases/latest)** 下载 `NotepadPlus-2.9.16-universal.dmg`
 - **官网直链**：[https://wanglp.cn:8081/notepadplus/download/](https://wanglp.cn:8081/notepadplus/download/)
-- **仓库内安装包**：[`dist/NotepadPlus-2.9.15-universal.dmg`](dist/NotepadPlus-2.9.15-universal.dmg)
-- **SHA-256**：`6a2822f1dbe7211aaac770c16538e5ff9726f41b6b7164435ea924b105dcc129`
+- **仓库内安装包**：[`dist/NotepadPlus-2.9.16-universal.dmg`](dist/NotepadPlus-2.9.16-universal.dmg)
+- **SHA-256**：`084888abc3ce255e40ce306e8ebd1d2a5beb4b034e792a363b7de13cb2a54253`
 
 ### 安装步骤
 
-1. 下载并打开 `NotepadPlus-2.9.15-universal.dmg`（支持 **macOS 14.0+**，**Apple Silicon & Intel Universal**）。
+1. 下载并打开 `NotepadPlus-2.9.16-universal.dmg`（支持 **macOS 14.0+**，**Apple Silicon & Intel Universal**）。
 2. 将 **NotepadPlus.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 复制完成后，从「应用程序」启动 NotepadPlus。
 4. 当前分发包采用本地临时签名（未经过 Apple Developer ID 公证），首次打开如遇系统拦截提示，请参考安装包内的「安装说明.txt」。
@@ -118,7 +118,7 @@
 ### 运行自动化测试与回归脚本
 
 ```sh
-# SwiftPM 核心单元测试（搜索、JSON/SQL/Markdown、行操作、书签、会话恢复等 127 项用例）
+# SwiftPM 核心单元测试（搜索、JSON/SQL/Markdown、行操作、书签、会话恢复等 132 项用例）
 swift test
 
 # 工作区模型与权限恢复集成回归（隔离临时目录，不影响用户生产数据）

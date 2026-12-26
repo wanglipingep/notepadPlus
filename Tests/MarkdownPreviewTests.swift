@@ -49,4 +49,21 @@ final class MarkdownPreviewTests: XCTestCase {
         XCTAssertEqual(MarkdownScrollPosition(sourceLine: 42.5, progress: 2).progress, 1)
         XCTAssertEqual(MarkdownScrollPosition(sourceLine: 42.5, progress: 0.4).sourceLine, 42.5)
     }
+
+    func testOrderedListStartNumberAndIntrawordUnderscoresAndZoomViewport() {
+        let markdown = """
+        6. **接口范围**
+
+        回复：sys_attachment 和 usb_file_key 不应被斜体化，但 _独立斜体_ 仍生效。
+        """
+        let html = MarkdownHTMLRenderer.render(markdown, theme: "dark", style: "monokai", zoom: 1.6, emptyMessage: "空")
+        XCTAssertTrue(html.contains("<ol start=\"6\">"))
+        XCTAssertTrue(html.contains("sys_attachment"))
+        XCTAssertTrue(html.contains("usb_file_key"))
+        XCTAssertTrue(html.contains("<em>独立斜体</em>"))
+        XCTAssertTrue(html.contains("user-scalable=no"))
+        XCTAssertTrue(html.contains("overflow-x:hidden"))
+        XCTAssertTrue(html.contains("data-total-lines=\"3\""))
+        XCTAssertTrue(html.contains("--zoom:1.60"))
+    }
 }

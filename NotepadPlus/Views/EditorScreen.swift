@@ -1028,18 +1028,21 @@ private struct MarkdownSplitDivider: View {
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 1)
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     let start = dragStartRatio ?? ratio
                     dragStartRatio = start
                     // The parent clamps the actual pane widths; this ratio
                     // remains stable as the window is resized.
-                    ratio = min(0.72, max(0.28, start + value.translation.width / max(totalWidth, 1)))
+                    ratio = min(0.80, max(0.20, start + value.translation.width / max(totalWidth, 1)))
                 }
                 .onEnded { _ in dragStartRatio = nil }
         )
+        .onTapGesture(count: 2) {
+            ratio = 0.50
+        }
         .accessibilityLabel("拖动调整编辑器与预览宽度")
-        .help("拖动调整编辑器与预览宽度")
+        .help("拖动调整编辑器与预览宽度（双击恢复均分）")
     }
 }
 
@@ -1082,6 +1085,42 @@ private struct MarkdownPreviewPane: View {
                 .help(preferences.tr("预览风格", "Preview style"))
                 .accessibilityLabel(preferences.tr("预览风格", "Preview style"))
                 Spacer()
+                HStack(spacing: 2) {
+                    Button {
+                        preferences.adjustMarkdownPreviewZoom(by: -0.1)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(preferences.clampedMarkdownPreviewZoom <= 0.701)
+                    .help(preferences.tr("缩小预览", "Zoom out preview"))
+
+                    Button {
+                        preferences.resetMarkdownPreviewZoom()
+                    } label: {
+                        Text("\(Int((preferences.clampedMarkdownPreviewZoom * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 38, minHeight: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .help(preferences.tr("重置预览缩放为 100%", "Reset preview zoom to 100%"))
+
+                    Button {
+                        preferences.adjustMarkdownPreviewZoom(by: 0.1)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(preferences.clampedMarkdownPreviewZoom >= 2.499)
+                    .help(preferences.tr("放大预览", "Zoom in preview"))
+                }
+                .padding(.horizontal, 4)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 Button {
                     NotificationCenter.default.post(name: .markdownCopyRequested, object: previewID)
                 } label: { Image(systemName: "doc.on.doc").frame(width: 26, height: 24) }
@@ -1120,6 +1159,7 @@ private struct MarkdownPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        configuration.ignoresViewportScaleLimits = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.userContentController.addUserScript(WKUserScript(
             source: MarkdownPreviewBridge.script, injectionTime: .atDocumentEnd,
@@ -1132,6 +1172,10 @@ private struct MarkdownPreview: UIViewRepresentable {
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.alwaysBounceHorizontal = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
+        webView.pageZoom = 1.0
+        context.coordinator.lockOpticalZoom(on: webView)
+        context.coordinator.lastAppliedZoom = CGFloat(preferences.clampedMarkdownPreviewZoom)
         context.coordinator.attach(webView)
         return webView
     }
@@ -1146,6 +1190,13 @@ private struct MarkdownPreview: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+        coordinator.lockOpticalZoom(on: webView)
+
+        let targetZoom = CGFloat(preferences.clampedMarkdownPreviewZoom)
+        if abs(coordinator.lastAppliedZoom - targetZoom) > 0.001 {
+            coordinator.applyZoom(targetZoom, to: webView)
+        }
+
         let cacheKey = "\(document.id.uuidString)|\(document.contentRevision)|\(preferences.appearance.rawValue)|\(preferences.markdownPreviewStyle.rawValue)"
         guard cacheKey != coordinator.lastCacheKey else { return }
         coordinator.lastCacheKey = cacheKey
@@ -1158,6 +1209,7 @@ private struct MarkdownPreview: UIViewRepresentable {
         default: theme = "dark"
         }
         let style = preferences.markdownPreviewStyle.rawValue
+        let currentZoom = preferences.clampedMarkdownPreviewZoom
         let emptyMessage = preferences.tr("开始输入 Markdown 后，预览会实时显示在这里。", "Start typing Markdown to see the live preview.")
         let useBodyUpdate = coordinator.hasLoadedContent
         let delay: TimeInterval = !useBodyUpdate ? 0 : (source.utf8.count > 100_000 ? 0.24 : 0.10)
@@ -1165,12 +1217,13 @@ private struct MarkdownPreview: UIViewRepresentable {
             if useBodyUpdate {
                 let bodyHTML = MarkdownHTMLRenderer.renderBody(source, emptyMessage: emptyMessage)
                 let rootClass = MarkdownHTMLRenderer.rootClassName(theme: theme, style: style)
+                let totalLines = MarkdownHTMLRenderer.lineCount(of: source)
                 DispatchQueue.main.async { [weak coordinator] in
                     guard let coordinator, coordinator.lastCacheKey == cacheKey else { return }
-                    coordinator.applyBody(bodyHTML, className: rootClass)
+                    coordinator.applyBody(bodyHTML, className: rootClass, totalLines: totalLines)
                 }
             } else {
-                let html = MarkdownHTMLRenderer.render(source, theme: theme, style: style, emptyMessage: emptyMessage)
+                let html = MarkdownHTMLRenderer.render(source, theme: theme, style: style, zoom: currentZoom, emptyMessage: emptyMessage)
                 DispatchQueue.main.async { [weak coordinator] in
                     guard let coordinator, coordinator.lastCacheKey == cacheKey else { return }
                     coordinator.apply(html: html)
@@ -1181,16 +1234,21 @@ private struct MarkdownPreview: UIViewRepresentable {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
         var parent: MarkdownPreview
         weak var webView: WKWebView?
         var lastCacheKey = ""
+        var lastAppliedZoom: CGFloat = 1.0
         var hasLoadedContent = false
         var isLoading = false
         var pendingHTML: String?
-        var pendingBodyUpdate: (bodyHTML: String, className: String)?
+        var pendingBodyUpdate: (bodyHTML: String, className: String, totalLines: Int)?
         var renderWorkItem: DispatchWorkItem?
         var observers: [NSObjectProtocol] = []
+        private weak var pinchGesture: UIPinchGestureRecognizer?
+        private weak var wheelZoomGesture: UIPanGestureRecognizer?
+        private var isScrollIPCInFlight = false
+        private var queuedScrollPosition: MarkdownScrollPosition?
 
         init(parent: MarkdownPreview) { self.parent = parent }
         deinit {
@@ -1198,14 +1256,56 @@ private struct MarkdownPreview: UIViewRepresentable {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
         }
 
+        func lockOpticalZoom(on webView: WKWebView) {
+            if abs(webView.pageZoom - 1.0) > 0.001 {
+                webView.pageZoom = 1.0
+            }
+            let scrollView = webView.scrollView
+            if scrollView.minimumZoomScale != 1.0 { scrollView.minimumZoomScale = 1.0 }
+            if scrollView.maximumZoomScale != 1.0 { scrollView.maximumZoomScale = 1.0 }
+            if scrollView.bouncesZoom { scrollView.bouncesZoom = false }
+            if scrollView.pinchGestureRecognizer?.isEnabled == true {
+                scrollView.pinchGestureRecognizer?.isEnabled = false
+            }
+            if abs(scrollView.zoomScale - 1.0) > 0.001 {
+                scrollView.setZoomScale(1.0, animated: false)
+            }
+            if scrollView.contentOffset.x != 0 {
+                scrollView.contentOffset = CGPoint(x: 0, y: scrollView.contentOffset.y)
+            }
+        }
+
         func detach() {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
+            if let webView {
+                if let pinchGesture { webView.removeGestureRecognizer(pinchGesture) }
+                if let wheelZoomGesture { webView.removeGestureRecognizer(wheelZoomGesture) }
+            }
+            pinchGesture = nil
+            wheelZoomGesture = nil
             webView = nil
         }
 
         func attach(_ webView: WKWebView) {
             self.webView = webView
+
+            // Replace iOS optical UIScrollView pinch-zoom with true CSS reflow
+            // zooming via `WKWebView.pageZoom`, preventing right-edge clipping
+            // and horizontal jump ("跑偏") when syncing scroll with the editor.
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            pinch.cancelsTouchesInView = false
+            pinch.delegate = self
+            webView.addGestureRecognizer(pinch)
+            pinchGesture = pinch
+
+            let wheelZoom = UIPanGestureRecognizer(target: self, action: #selector(handleWheelZoom(_:)))
+            wheelZoom.allowedScrollTypesMask = .continuous
+            wheelZoom.cancelsTouchesInView = false
+            wheelZoom.delegate = self
+            webView.addGestureRecognizer(wheelZoom)
+            wheelZoomGesture = wheelZoom
+
             observers.append(NotificationCenter.default.addObserver(forName: .markdownEditorDidScroll, object: nil, queue: .main) { [weak self] notification in
                 guard let self, let request = notification.object as? MarkdownScrollRequest,
                       request.documentID == self.parent.document.id else { return }
@@ -1217,6 +1317,56 @@ private struct MarkdownPreview: UIViewRepresentable {
                     if case .success(let text as String) = result { UIPasteboard.general.string = text }
                 }
             })
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+            if gestureRecognizer === wheelZoomGesture, event.type == .scroll {
+                return event.modifierFlags.contains(.control)
+            }
+            return true
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === wheelZoomGesture {
+                return gestureRecognizer.modifierFlags.contains(.control)
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard recognizer.state == .changed, abs(recognizer.scale - 1) > 0.04 else { return }
+            let delta = recognizer.scale > 1 ? 0.05 : -0.05
+            parent.preferences.adjustMarkdownPreviewZoom(by: delta)
+            recognizer.scale = 1
+        }
+
+        @objc private func handleWheelZoom(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let delta = recognizer.translation(in: view).y
+            guard abs(delta) >= 8 else { return }
+            parent.preferences.adjustMarkdownPreviewZoom(by: delta < 0 ? 0.1 : -0.1)
+            recognizer.setTranslation(.zero, in: view)
+        }
+
+        func applyZoom(_ zoom: CGFloat, to webView: WKWebView) {
+            lastAppliedZoom = zoom
+            lockOpticalZoom(on: webView)
+            guard hasLoadedContent else { return }
+            let position = parent.document.markdownScrollPosition ?? MarkdownScrollPosition()
+            webView.callAsyncJavaScript(
+                "window.notepadMarkdown.setZoom(zoom, line, progress)",
+                arguments: ["zoom": Double(zoom), "line": position.sourceLine, "progress": position.progress],
+                in: nil,
+                in: .defaultClient,
+                completionHandler: nil
+            )
         }
 
         func apply(html: String) {
@@ -1235,32 +1385,59 @@ private struct MarkdownPreview: UIViewRepresentable {
                 arguments: ["html": html, "line": position.sourceLine, "progress": position.progress], in: nil, in: .defaultClient, completionHandler: nil)
         }
 
-        func applyBody(_ bodyHTML: String, className: String) {
+        func applyBody(_ bodyHTML: String, className: String, totalLines: Int) {
             guard let webView else { return }
             guard hasLoadedContent else {
-                pendingBodyUpdate = (bodyHTML, className)
+                pendingBodyUpdate = (bodyHTML, className, totalLines)
                 return
             }
             let position = parent.document.markdownScrollPosition ?? MarkdownScrollPosition()
-            webView.callAsyncJavaScript("window.notepadMarkdown.updateBody(bodyHTML, className, line, progress)",
-                arguments: ["bodyHTML": bodyHTML, "className": className, "line": position.sourceLine, "progress": position.progress],
+            webView.callAsyncJavaScript("window.notepadMarkdown.updateBody(bodyHTML, className, line, progress, totalLines)",
+                arguments: ["bodyHTML": bodyHTML, "className": className, "line": position.sourceLine, "progress": position.progress, "totalLines": totalLines],
                 in: nil, in: .defaultClient, completionHandler: nil)
         }
 
         func scroll(to position: MarkdownScrollPosition) {
-            guard hasLoadedContent else { return }
-            webView?.callAsyncJavaScript("window.notepadMarkdown.scrollToPosition(line, progress)",
-                arguments: ["line": position.sourceLine, "progress": position.progress], in: nil, in: .defaultClient, completionHandler: nil)
+            guard hasLoadedContent, let webView else { return }
+            lockOpticalZoom(on: webView)
+            if isScrollIPCInFlight {
+                queuedScrollPosition = position
+                return
+            }
+            isScrollIPCInFlight = true
+            webView.callAsyncJavaScript(
+                "window.notepadMarkdown.scrollToPosition(line, progress)",
+                arguments: ["line": position.sourceLine, "progress": position.progress],
+                in: nil,
+                in: .defaultClient
+            ) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isScrollIPCInFlight = false
+                    if let next = self.queuedScrollPosition {
+                        self.queuedScrollPosition = nil
+                        self.scroll(to: next)
+                    }
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
             hasLoadedContent = true
+            lockOpticalZoom(on: webView)
+            let zoom = CGFloat(parent.preferences.clampedMarkdownPreviewZoom)
+            lastAppliedZoom = zoom
             if let bodyUpdate = pendingBodyUpdate {
                 pendingBodyUpdate = nil
-                applyBody(bodyUpdate.bodyHTML, className: bodyUpdate.className)
+                applyBody(bodyUpdate.bodyHTML, className: bodyUpdate.className, totalLines: bodyUpdate.totalLines)
             } else if let pendingHTML {
                 apply(html: pendingHTML)
+            } else if let position = parent.document.markdownScrollPosition {
+                scroll(to: position)
+            }
+            if abs(zoom - 1.0) > 0.001 {
+                applyZoom(zoom, to: webView)
             }
         }
 
